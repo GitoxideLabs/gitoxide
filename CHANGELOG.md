@@ -5,6 +5,283 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.63.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-5a9603c257c40f2a026533ddf3d935eddecacbce/> clarify PQC preference, fallback, scope, and TLS behavior
+  Distinguish preferring hybrid post-quantum key exchange
+  (`X25519MLKEM768`) from guaranteeing it in the root `Cargo.toml` feature
+  documentation: note that `rustls` falls back to classical key exchange
+  (`SECP384R1` first) when a server does not support it, and add one
+  shared explanation of hybrid key exchange and its confidentiality-only
+  scope under `Build Configuration`.
+  
+  Clarify `curl`-over-`gix-reqwest` precedence (replacing the stale
+  statements claiming only one HTTP backend can be enabled) so users know
+  default `max` enables `curl` and overrides `gix-reqwest` unless default
+  features are disabled. Note under `lean` (as under `max`) that `libcurl`
+  decides TLS behavior, clarify `http-client-curl` and
+  `http-client-curl-openssl`, and add brief TLS summaries to the
+  `http-client-*` building blocks.
+- <csr-id-a4d14926805df21405c6f59e39465ce483df5fda/> note post-quantum key exchange with `http-client-curl-rustls`
+  `max` can be amended with `http-client-curl-rustls`, which now uses
+  `rustls` and so offers the hybrid post-quantum `X25519MLKEM768` first.
+  Say so, so that users of `max` who want post-quantum key exchange know
+  how to get it.
+- <csr-id-92eb444e4b96b5104d401eba35a78ee5ce9c4ad3/> correct `max-pure`'s documented build requirements
+  The `max-pure` documentation said it needs no C compiler, but its
+  cryptography library compiles C: `ring` when the sentence was written,
+  `aws-lc-sys` now. The README already says installing it needs "just
+  Rust and a C compiler", and the project's `pure-rust` check
+  (`tests/it/qa/pure-rust.sh`) builds it with `gcc` but without `cmake`,
+  `g++`, `make` or `pkg-config`, and warns when a C compiler runs.
+  
+  Say so, while keeping the statement that only Rust is allowed and
+  naming `aws-lc-sys` as a current exception. In a comment that
+  isn't rendered as documentation, tell maintainers not to add
+  dependencies that compile code in other languages, so that the C
+  compiler isn't read as permission for more.
+  
+  The documentation names `max-pure` as a build that offers post-quantum
+  key exchange, so its requirements should be stated accurately.
+- <csr-id-a84e244822c5af454954b22ba512cbccae56e8f4/> note post-quantum key exchange in `max` and `max-pure`
+  With `max`, HTTPS goes through `libcurl`, which may be the system's and
+  decides whether post-quantum key exchange is offered. `max-pure` uses
+  `rustls`, which offers the hybrid post-quantum `X25519MLKEM768` first.
+  Document this so users who want post-quantum key exchange know which
+  build offers it, and note that `max-pure`'s reqwest transport supports
+  only Basic authentication with HTTP and HTTPS proxies.
+
+### New Features
+
+- <csr-id-0fe3cbd1ec23f9b8f4a80791a505a845e0498f45/> show repository paths in `gix env`
+  <!-- agent -->
+  Linked worktrees and configuration overrides can move repository metadata
+  away from the default layout. Report the effective directories, index,
+  and shallow file so users can see which paths Gitoxide will use.
+- <csr-id-2c1bd6181ce2517d9eada0fc6e3e3fc4993fb512/> configure watch status pooling with `--pool`
+  <!-- agent -->
+  Give each repository its own pool by default to keep changes in its watch
+  coverage local. Offer a shared pool for runs that benefit from deduplicating
+  watches across repositories.
+  
+  Use `--pool none` in place of `--no-pool`. Use `--pool shared` to retain the
+  previous cross-repository pooling behavior.
+- <csr-id-4865029d8efa3b3b571ac7b6ec2e9b3f3dd549fb/> accept `-r` in `ein`
+  <!-- agent -->
+  Let callers select a repository from another directory the same way as in `gix`.
+  Use that selection as the default for `init` and `tool` while honoring explicit
+  command paths.
+- <csr-id-1946117e57bc535c86b722352cb8fbbb64135fa7/> add `gix worktree relocate <destination>`
+  <!-- agent -->
+  Move a main checkout, linked worktree or bare repository without
+  breaking the links between checkouts. Unlike bulk organization, the
+  command takes an exact destination and requires its parent to exist.
+- <csr-id-906fe340b4b0fa1f392c95539c63ec098ac33fe1/> accept `ein t organise -e`
+  <!-- agent -->
+  The organizer is easy to reach with either spelling. Accept
+  `organise` alongside `organize` and `-e` alongside `--execute`.
+  The CLI journey exercises the new spellings with an origin override
+  and retains coverage of the other spellings.
+- <csr-id-16ed676280375fc9904c035077b6e4ac9d4ebb55/> render live status for `gix status --monitor`
+  <!-- agent -->
+  While editing and staging files, it's useful to see what remains to be
+  committed at a glance. Repeatedly running `gix status` fills the terminal
+  with stale copies, and `gix watch status` logs changes across checkouts.
+  
+  Use monitored snapshots from `gix` to keep the familiar status listing
+  for one worktree current without writing the index. Redraw only the
+  listing and its footer so earlier terminal output stays visible. Leave
+  the last snapshot in place on `Ctrl-C`.
+  
+  Fit the listing to the terminal and report how many rows are hidden.
+  For redirected output, emit a complete snapshot whenever the displayed
+  status changes, with a blank line between snapshots.
+- <csr-id-b452660eb5e663a93e401d5a8a2fdd452ccae8e4/> log changes across checkouts with `gix watch status`
+  <!-- agent -->
+  When watching several checkouts, raw filesystem notifications make it
+  hard to tell which files are staged, which paths are clean again and
+  which branch moved. Keep a monitored status snapshot per checkout and
+  print timestamped changes under its path and HEAD. Show full scans,
+  coverage interruptions and worktree transitions alongside those changes.
+  
+  Follow nested repositories and initialized submodules from the existing
+  ignore-aware inventory. Compare shared refs once per project and keep
+  private refs with their checkout. Leave plain `gix watch` available for
+  inspecting the underlying notifications.
+- <csr-id-a25753a0ee0830fc8b0f2395d6ae4092f5a73fe6/> walk all refs and list objects with `gix rev list`
+  <!-- agent -->
+  Use `--all` to start from refs and worktree `HEAD`s. An explicit revision
+  can add another starting point. Apply `--limit` to the commit iterator.
+  
+  `--objects` lists full IDs for reachable commits, annotated tags, trees
+  and blobs, with names for non-commit objects. Accept direct tree and
+  blob inputs in object mode. Emit commits before traversing trees,
+  deduplicate reachable objects, and check blob presence without inflating
+  contents. Stream the listing through a buffered writer.
+- <csr-id-beda428052395978030bd3c01b08f23545a074c6/> support `ein -t` tracing
+  <!-- agent -->
+  Expose the same trace levels in `ein` as in `gix` so tools like `ein t hours`
+  can be profiled through their existing spans. Share the trace arguments,
+  subscriber setup, and completion generation. Buffer traces for stderr so
+  callers can capture command output separately.
+  
+  Use `--threads` for the thread limit when tracing is enabled. Keep the `-t`
+  thread shorthand in builds without tracing.
+- <csr-id-dc728dd97ee2e3fe3ea85d0e0fff9a06b49e0954/> accept `-c` configuration overrides in `ein`
+  <!-- agent -->
+  Allow one-off changes such as disabling the commit-graph while timing
+  `ein t hours` without editing repository configuration or spelling out
+  the numbered Git environment variables.
+  
+  Share the flag definition and the open-options handling with `gix`.
+  Open repositories with the overrides before passing them to hours and
+  query. Let init apply them during creation and organize use an explicit
+  origin URL when choosing a destination.
+
+### Bug Fixes
+
+- <csr-id-db9442528de498742742ec521184f5271225fc51/> fix documentation builds on docs.rs
+  Since 0.54.0, every published `gitoxide` release (0.54.0 through 0.62.0)
+  has failed to build on docs.rs because `document-features` interprets
+  the five `##` comments introduced under `[workspace.lints.clippy]` in
+  3bbae6f651 as unattached feature documentation.
+  
+  Change those five `##` comments to single `#` comments so `gitoxide`
+  documentation builds cleanly on docs.rs and locally with
+  `cargo +nightly doc -p gitoxide --features document-features,max`.
+
+### Performance
+
+- <csr-id-6b88b28441a998fd8909ac6cd9cef5c0f9e47bd8/> default `gix rev list` to a 4 MiB delta cache
+  <!-- agent -->
+  Use a 4 MiB pack delta cache for the command when neither
+  `core.deltaBaseCacheLimit` nor `gitoxide.core.defaultPackCacheMemoryLimit`
+  is configured. Apply the default to the in-memory repository config so
+  existing settings, including an explicit zero, keep their meaning.
+  
+  Benchmark `gix rev list --objects --all` against
+  `git rev-list --objects --all` on arm64 macOS with Apple Git 2.54.0.
+  The release build used `--no-default-features --features small,fast`.
+  Both commands used the same frozen refs, worktree tips, and packs, with
+  stdout redirected to `/dev/null`. The Git snapshot (`566b6997dd`) has
+  848,364 reachable objects and the Gitoxide snapshot (`39d55cf7c5`) has
+  505,130.
+  
+  The table shows median wall time and peak RSS from 3–11 interleaved
+  warm runs per configuration. The prior 64-slot cache uses
+  `-c gitoxide.core.defaultPackCacheMemoryLimit=96m` to reproduce the
+  previous default. Larger cache budgets use `core.deltaBaseCacheLimit`.
+  
+  | Snapshot | CLI and delta cache | Wall time (s) | Peak RSS (MiB) |
+  | --- | --- | ---: | ---: |
+  | Git | Git CLI | 4.852 | 729.4 |
+  | Git | `gix`, prior 64-slot cache | 6.102 | 316.7 |
+  | Git | `gix`, 4 MiB default | 4.141 | 352.4 |
+  | Git | `gix`, 8 MiB | 3.860 | 409.6 |
+  | Git | `gix`, 24 MiB | 3.665 | 515.0 |
+  | Git | `gix`, 32 MiB | 3.622 | 590.3 |
+  | Git | `gix`, 56 MiB | 3.608 | 733.1 |
+  | Git | `gix`, 128 MiB | 3.548 | 1056.5 |
+  | Gitoxide | Git CLI | 0.832 | 209.4 |
+  | Gitoxide | `gix`, prior 64-slot cache | 0.462 | 170.5 |
+  | Gitoxide | `gix`, 4 MiB default | 0.401 | 192.6 |
+  | Gitoxide | `gix`, 9 MiB | 0.410 | 210.8 |
+  
+  At comparable RSS, `gix` took 26% less time on the Git snapshot with
+  56 MiB and 51% less on the Gitoxide snapshot with 9 MiB.
+  
+  The smallest tested budget on Git within 3% of the fastest median was
+  32 MiB (590 MiB peak RSS). The 128 MiB budget (1057 MiB RSS) was 2%
+  quicker and had the fastest median through 512 MiB. On Gitoxide, the
+  4 MiB default (193 MiB RSS) had the fastest median through 256 MiB.
+  
+  Verified cache selection for absent settings, explicit budgets, and
+  explicit zero. Both CLIs produced the same reachable object IDs.
+  `gix` listings were byte-identical across the checked cache settings.
+
+### New Features (BREAKING)
+
+- <csr-id-a114a58138ca1ab59ee9a5e5f1eeba8e0f0fdccf/> watch multiple repositories with `gix watch status`
+  <!-- agent -->
+  Use one status log for repositories that previously needed separate commands.
+  Accept additional paths and service each watch with its usual worktree and
+  nested repository coverage.
+  
+  Keep the primary event format and add a repository path to events from other
+  watches. Preserve each explicit watch's normal opening and refresh behavior.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 51 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 17 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3483 from GitoxideLabs/watch-status-interactive ([`ea28c1c`](https://github.com/GitoxideLabs/gitoxide/commit/ea28c1c120593ce6cd0ebab64d0032355814eef4))
+  - Merge pull request #3466 from GitoxideLabs/ahead-behind-perf ([`2332f04`](https://github.com/GitoxideLabs/gitoxide/commit/2332f04b9d2f419e7dee9e69fe253871d558f555))
+  - Merge pull request #3477 from EliahKagan/claude/update-cargo-deny-pin ([`06c2af5`](https://github.com/GitoxideLabs/gitoxide/commit/06c2af56be9e7523c7ecaebe60aec984f93bcd48))
+  - Update the pinned `cargo-deny` to 0.22.3 ([`014048e`](https://github.com/GitoxideLabs/gitoxide/commit/014048e2f57e992382d4255a70f11106174e1e39))
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3449 from GitoxideLabs/fix-curl-redirect ([`2df43bb`](https://github.com/GitoxideLabs/gitoxide/commit/2df43bb25904906a7a691a028e069637e41b1e26))
+  - Use the Crossterm terminal hangup fixes in workspace builds ([`ae00e1b`](https://github.com/GitoxideLabs/gitoxide/commit/ae00e1b7640beed85daa8dcca0fbe89603bcbd96))
+  - Merge pull request #3447 from GitoxideLabs/ssh-revoke ([`58c655e`](https://github.com/GitoxideLabs/gitoxide/commit/58c655e0318d6196a2cda7349a004abf53283603))
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Show repository paths in `gix env` ([`0fe3cbd`](https://github.com/GitoxideLabs/gitoxide/commit/0fe3cbd1ec23f9b8f4a80791a505a845e0498f45))
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Merge pull request #3428 from GitoxideLabs/dedup-watches-trials ([`ff7613f`](https://github.com/GitoxideLabs/gitoxide/commit/ff7613fe7af85a2a311e29c888f626cb9114fdee))
+  - Configure watch status pooling with `--pool` ([`2c1bd61`](https://github.com/GitoxideLabs/gitoxide/commit/2c1bd6181ce2517d9eada0fc6e3e3fc4993fb512))
+  - Accept `-r` in `ein` ([`4865029`](https://github.com/GitoxideLabs/gitoxide/commit/4865029d8efa3b3b571ac7b6ec2e9b3f3dd549fb))
+  - Merge pull request #3410 from yuxino/fix-rustdoc-redundant-monitor-links ([`4ef6b6f`](https://github.com/GitoxideLabs/gitoxide/commit/4ef6b6f18fa2210e5474b60625531c6784b1557a))
+  - Fix Clippy warnings from Rust 1.101 ([`53fba1b`](https://github.com/GitoxideLabs/gitoxide/commit/53fba1b0584364155257042b97630be2542e0111))
+  - Merge pull request #3400 from GitoxideLabs/worktree-notification-batching ([`20e23e8`](https://github.com/GitoxideLabs/gitoxide/commit/20e23e8a7f85d604fd43f307c2907e7e6c2d1846))
+  - Merge pull request #3376 from GitoxideLabs/ein-organise-fix ([`5bfba9e`](https://github.com/GitoxideLabs/gitoxide/commit/5bfba9e7ba5f4436f4b269a409d5a7187c02884f))
+  - Add `gix worktree relocate <destination>` ([`1946117`](https://github.com/GitoxideLabs/gitoxide/commit/1946117e57bc535c86b722352cb8fbbb64135fa7))
+  - Accept `ein t organise -e` ([`906fe34`](https://github.com/GitoxideLabs/gitoxide/commit/906fe340b4b0fa1f392c95539c63ec098ac33fe1))
+  - Merge pull request #3382 from GitoxideLabs/status-watch-more ([`cb7fb5c`](https://github.com/GitoxideLabs/gitoxide/commit/cb7fb5c297366f8fde762eed5462e55b90839a62))
+  - Watch multiple repositories with `gix watch status` ([`a114a58`](https://github.com/GitoxideLabs/gitoxide/commit/a114a58138ca1ab59ee9a5e5f1eeba8e0f0fdccf))
+  - Merge pull request #3041 from GitoxideLabs/tix-improvements ([`dae14be`](https://github.com/GitoxideLabs/gitoxide/commit/dae14be98aa55c9df3c15faa99087fc93490cbf5))
+  - Initialize `gix tix` before repository discovery ([`d606d45`](https://github.com/GitoxideLabs/gitoxide/commit/d606d4580ea8a612e7b9431b556a7e6ce2e81091))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Render live status for `gix status --monitor` ([`16ed676`](https://github.com/GitoxideLabs/gitoxide/commit/16ed676280375fc9904c035077b6e4ac9d4ebb55))
+  - Log changes across checkouts with `gix watch status` ([`b452660`](https://github.com/GitoxideLabs/gitoxide/commit/b452660eb5e663a93e401d5a8a2fdd452ccae8e4))
+  - Merge pull request #3373 from EliahKagan/copilot/run-ci/pqc-tls-docs ([`77da467`](https://github.com/GitoxideLabs/gitoxide/commit/77da46785ab4d727cadd5c4839bf77d88b5c767b))
+  - Clarify PQC preference, fallback, scope, and TLS behavior ([`5a9603c`](https://github.com/GitoxideLabs/gitoxide/commit/5a9603c257c40f2a026533ddf3d935eddecacbce))
+  - Fix documentation builds on docs.rs ([`db94425`](https://github.com/GitoxideLabs/gitoxide/commit/db9442528de498742742ec521184f5271225fc51))
+  - Merge pull request #3362 from GitoxideLabs/sirocco-default ([`a9fe42d`](https://github.com/GitoxideLabs/gitoxide/commit/a9fe42d1a270bbe1cf42b2520e64b9ef659911af))
+  - Merge pull request #3337 from GitoxideLabs/glob-case-sensitive-bracket ([`820cd82`](https://github.com/GitoxideLabs/gitoxide/commit/820cd82794ad127ddfda379f2f1646a0648270c4))
+  - Merge pull request #3335 from GitoxideLabs/status-failure-resistance ([`6474ab7`](https://github.com/GitoxideLabs/gitoxide/commit/6474ab7f5a1479b6f70d1db17ed5f25a08102419))
+  - Merge pull request #3313 from EliahKagan/claude/run-ci/curl-rust-tls-static-libcurl ([`aa58158`](https://github.com/GitoxideLabs/gitoxide/commit/aa58158271427730b3fb5d88d476f2f7b5bbe736))
+  - Note post-quantum key exchange with `http-client-curl-rustls` ([`a4d1492`](https://github.com/GitoxideLabs/gitoxide/commit/a4d14926805df21405c6f59e39465ce483df5fda))
+  - Merge pull request #3312 from EliahKagan/claude/run-ci/gix-reqwest-prefer-pq-kx ([`abc3d4c`](https://github.com/GitoxideLabs/gitoxide/commit/abc3d4ca1f78df246bd00b6a54faa5eaae80e15e))
+  - Correct `max-pure`'s documented build requirements ([`92eb444`](https://github.com/GitoxideLabs/gitoxide/commit/92eb444e4b96b5104d401eba35a78ee5ce9c4ad3))
+  - Note post-quantum key exchange in `max` and `max-pure` ([`a84e244`](https://github.com/GitoxideLabs/gitoxide/commit/a84e244822c5af454954b22ba512cbccae56e8f4))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Merge pull request #3017 from GitoxideLabs/http-proxy-reqwest ([`26224bf`](https://github.com/GitoxideLabs/gitoxide/commit/26224bfc095345a1686cab66a679e12e642ae20f))
+  - Import the upstream `reqwest` snapshot for `gix-reqwest` ([`a84f3c8`](https://github.com/GitoxideLabs/gitoxide/commit/a84f3c8f380592572f927ddc91e1e13977545aff))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Default `gix rev list` to a 4 MiB delta cache ([`6b88b28`](https://github.com/GitoxideLabs/gitoxide/commit/6b88b28441a998fd8909ac6cd9cef5c0f9e47bd8))
+  - Walk all refs and list objects with `gix rev list` ([`a25753a`](https://github.com/GitoxideLabs/gitoxide/commit/a25753a0ee0830fc8b0f2395d6ae4092f5a73fe6))
+  - Merge pull request #3282 from GitoxideLabs/gitoxide-core-perf ([`b86e3e2`](https://github.com/GitoxideLabs/gitoxide/commit/b86e3e242dd98c517a0914a0df2d2c677d48f532))
+  - Support `ein -t` tracing ([`beda428`](https://github.com/GitoxideLabs/gitoxide/commit/beda428052395978030bd3c01b08f23545a074c6))
+  - Accept `-c` configuration overrides in `ein` ([`dc728dd`](https://github.com/GitoxideLabs/gitoxide/commit/dc728dd97ee2e3fe3ea85d0e0fff9a06b49e0954))
+  - Merge pull request #3274 from GitoxideLabs/fix-fuxx ([`f9b2c54`](https://github.com/GitoxideLabs/gitoxide/commit/f9b2c547f40390dbe4aab241765b56173cdb21b7))
+  - Merge pull request #3255 from sambrightman/dirwalk-ignored-and-empty-collapse ([`43687a6`](https://github.com/GitoxideLabs/gitoxide/commit/43687a6cb9a167397ed5902865ac76171e7c83f1))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.62.0 (2026-11-22)
 
 Headline benefits of this extra-curricular release are various security improvements,

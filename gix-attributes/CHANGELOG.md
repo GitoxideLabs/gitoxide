@@ -5,13 +5,76 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.39.0 (2027-01-02)
+
+### Changed
+
+- <csr-id-4afd1c97a0d9c489b68af1acbf0b4145dfc89843/> distinguish bare attributes from assigned values
+  <!-- agent -->
+  Git treats `attr` and `attr=value` as distinct states, even for
+  `attr=` and `attr=true`. Treating both as set caused archives to omit
+  paths with `export-ignore=false` and rename scoring to treat unknown
+  `diff` drivers as requests to force text.
+
+### Bug Fixes
+
+- <csr-id-96a58b9ff5b05abde74b38722cf61109860d7fe3/> refresh outcomes when attribute metadata changes
+  A reused `Outcome` could retain old macro assignments or selected IDs
+  when its collection changed without changing the number of names. This
+  can happen when loading higher-priority macros from `info/attributes`
+  or reusing an outcome with another collection.
+  
+  Track the metadata version shared by collections and outcomes. Refresh
+  macro assignments and resolve selections by name when it changes.
+
+### Changed (BREAKING)
+
+- <csr-id-e108f3fff6192c4259f662015056e55e1e9b0267/> register parsed lists with `Search::add_pattern_list()`
+  <!-- agent -->
+  Worktree stacks need to parse attribute lists before registering their
+  names and macros so a later `.gitignore` read can fail without
+  publishing those attributes. File and buffer parsing already live in
+  `gix_glob::search::pattern::List`.
+  
+  Replace `Search::add_patterns_file()` and `Search::add_patterns_buffer()`
+  with one registration method. Parse lists with `List::from_file()` or
+  `List::from_bytes()`, then pass the list to `Search::add_pattern_list()`.
+  This keeps macro filtering and metadata registration in one place.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 8 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 3 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3412 from izzetemredemir/unset-worktree-encoding ([`fed0e3f`](https://github.com/GitoxideLabs/gitoxide/commit/fed0e3ffb5013fd9ab29e206d88ef99a4bd7f550))
+  - Distinguish bare attributes from assigned values ([`4afd1c9`](https://github.com/GitoxideLabs/gitoxide/commit/4afd1c97a0d9c489b68af1acbf0b4145dfc89843))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Register parsed lists with `Search::add_pattern_list()` ([`e108f3f`](https://github.com/GitoxideLabs/gitoxide/commit/e108f3fff6192c4259f662015056e55e1e9b0267))
+  - Review ([`44cfac6`](https://github.com/GitoxideLabs/gitoxide/commit/44cfac672056ea7ae8962405a38f1ba5a60d67a9))
+  - Review ([`5ab9404`](https://github.com/GitoxideLabs/gitoxide/commit/5ab94044c78f94447e2601689e7d6acb1f65ac6e))
+  - Refresh outcomes when attribute metadata changes ([`96a58b9`](https://github.com/GitoxideLabs/gitoxide/commit/96a58b9ff5b05abde74b38722cf61109860d7fe3))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.38.0 (2026-11-22)
 
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 8 commits contributed to the release.
+- 9 commits contributed to the release.
 - 31 days passed between releases.
 - 0 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -23,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))
   - Merge pull request #3143 from GitoxideLabs/fast-ci ([`c4a28f8`](https://github.com/GitoxideLabs/gitoxide/commit/c4a28f8c9331603ee2e2928974ee587a23026c49))

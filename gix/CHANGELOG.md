@@ -5,6 +5,1779 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.92.0 (2027-01-02)
+
+### Changed
+
+- <csr-id-9e0ec2eb7d8a875a88544fd6d6cbfb4648aac7d5/> reject shallow-file overrides during fetch
+  This is just a quick implementation to fail (too) early if
+  overrides are used for shallow files. It's a niche anyway,
+  and can one day be fixed properly if it's of any use.
+  
+  We are deep in niche-fixes territory here, time to stop.
+  
+  <!-- agent -->
+  A shallow-file override can point to a read-only input such as
+  `/dev/null`. Repository fetch previously passed that same path to
+  `gix-protocol` as a potential lock and write destination.
+  
+  Reject the override before pack negotiation rather than adding a second
+  path to the protocol API. Read-only operations still honor the override.
+
+### Documentation
+
+- <csr-id-647a2c833736ad301c6814180c9762e1a3846278/> fix run-together opening lines of `notify` and `monitor`
+  The opening lines of `notify` and `status::monitor` ran into the text
+  after them, for lack of a paragraph break. The first two sentences of
+  `notify` also overlapped, so combine them.
+  
+  Also document the private `status::collect` module in one place, as
+  `rustdoc` joins such documentation without a paragraph break.
+- <csr-id-53a6037f1b9fa27c07a5099de56f4669e9deb6dc/> align HTTP transport feature docs and fix curl-rustls typo
+  `gix/Cargo.toml`'s `blocking-http-transport-*` feature docs had fallen
+  behind `gix-transport/Cargo.toml`, omitting TLS and post-quantum key
+  exchange behavior, `native-tls`-over-`rustls` precedence on `reqwest`,
+  static `libcurl` tradeoffs on `curl-rustls`, and Basic-only proxy
+  authentication on `reqwest`. They also contained a stale
+  `http-client-curl-rust-ssl` typo in
+  `blocking-http-transport-curl-rustls` and claimed
+  `blocking-http-transport-curl-openssl` enables the `openssl` backend
+  rather than `curl`'s `ssl` feature.
+  
+  Fix the typo to `blocking-http-transport-curl-openssl`, add a concise
+  shared note on `rustls` hybrid post-quantum key exchange, classical
+  fallback (`SECP384R1` first), process-wide `CryptoProvider` overrides,
+  and scope, and align the `blocking-http-transport-curl*` and
+  `blocking-http-transport-reqwest*` feature descriptions with
+  `gix-transport`.
+
+### New Features
+
+- <csr-id-c0c5b4506e0ef1f6b9b7df69c9b8b94a6c5f2b95/> allow exact exclusions on revision walks
+  <!-- agent -->
+  Without a commit-graph, a shared ancestor dated in the future can
+  remain visible past the date cutoff. Callers that need exact ranges
+  should not have to leave `Repository::rev_walk()` to disable it.
+  
+  Forward `require_exact(true)` to ordinary, cached and topological
+  walks. Keep the fast default and document the potential cost of
+  following all available ancestry. Verify that reusing metadata after
+  an exact walk does not change the default result.
+- <csr-id-a9decb19809ff72d75e7282e050d16e2d2266e76/> apply `safe.bareRepository` during discovery
+  <!-- agent -->
+  An embedded bare repository may belong to the user who checked out
+  the enclosing worktree. Ownership alone then gives local configuration
+  full trust even when the user requested explicit bare repository selection.
+  
+  Keep track of whether discovery found the directory itself or followed
+  a `.git` entry, since both can resolve to the same private Git directory.
+  Apply protected `safe.bareRepository=explicit` before consulting local
+  `core.worktree` and retain that decision across reloads. Reduce trust
+  even with `safe.directory=*`, or reject the repository when
+  `bail_if_untrusted(true)` is set.
+  
+  Validate every protected assignment in order, since Git diagnoses an
+  invalid value even if a later assignment would otherwise override it.
+  
+  Keep Git's exceptions for worktree and submodule administration, direct
+  opens and `GIT_DIR`. An enforced trust level remains authoritative.
+  
+  The Starship report involved discovery from deeper paths, a split
+  checkout and a repository-local include. Compare strict discovery with
+  Git for these layouts, a bare repository and a missing checkout, with
+  and without a wildcard allowlist. Check that reduced trust still permits
+  reading `HEAD` without letting local configuration supply a checkout.
+- <csr-id-f6fa6f9bca62aa62adee073eddd571e423619996/> expose `safe.bareRepository` in the configuration tree
+  <!-- agent -->
+  Configuration consumers need to validate the discovery policy without
+  opening a repository. Register the key with Git's default of `all` and
+  accept only the exact names `all` and `explicit`.
+- <csr-id-85f7d30494f5b0b74f47bc87ed5a9e9fe813275b/> parse `core.fsync` components
+  This implementation intentionally deviates to support all of Git, but also
+  allow multi-value overrides. After all, it really makes no sense to introduce
+  just comma-separated values without also supporting multi-value options.
+  
+  <!-- agent -->
+  Give configuration writers access to Git's component selection policy and
+  platform defaults. Accept comma-separated components, aggregate names, and
+  removals from the defaults. Add `config` as the Gitoxide component for
+  configuration files, including it in `all` so the full sync policy covers it.
+- <csr-id-e31677a59c2706aa9e4e83a0c30af906cd842b49/> add `status::monitor::Subscriptions` for on-demand worktree status
+  <!-- agent -->
+  Consumers need to track changes across checkouts even when only one is
+  visible. `Subscriptions` manages status handles by `CheckoutId`. Pass
+  `handles()` to the monitor when waiting for notifications, then call
+  `service()` to retire closed handles without computing snapshots.
+  
+  Call `refresh()` when a view needs status. `RefreshMode` selects pending
+  notifications, known writes (`Scoped`), or a full scan. `remove()` drops
+  a baseline and its retries without changing notification coverage.
+  
+  Opening a checkout or resolving options can fail before a handle exists.
+  Use `next_retry()` and `take_due_retries()` for one-shot wakeups even in
+  that case, or `defer()` to record writes and schedule a later attempt
+  without opening the checkout.
+- <csr-id-3e94a61f4c9ebf7f068b1eb4f31a93ea0aa5575c/> list affected status paths with `Change::locations()`
+  <!-- agent -->
+  A rename can keep its destination while switching sources. Invalidating
+  only the destination leaves stale data for both sources. Looking only at
+  the current item also misses removals.
+  
+  Use `Change::previous()` and `Change::current()` to inspect both sides of
+  a delta. `Item::source_location()` returns the source of a staged or
+  worktree rename or copy. `Change::locations()` yields the distinct paths
+  without allocating a collection: the item path first, then the previous
+  and current sources, if present.
+- <csr-id-8212b95b062eba384b92d22571ba41f9727f8265/> add `SnapshotId` to detect missed status refreshes
+  <!-- agent -->
+  A second edit to an already modified file can leave the status items
+  unchanged. A per-handle counter can also match after switching handles.
+  Neither reliably tells a consumer whether a delta applies to its cache.
+  
+  Compare the cached `Snapshot::id()` with `Refresh::previous_id()` before
+  applying a delta. If they differ, rebuild from `Refresh::snapshot()`.
+  The first successful refresh has no previous ID.
+  
+  `SnapshotId` is unique across handles within the process. Cache hits and
+  verified no-ops keep the same ID. Rechecking covered paths advances it
+  even if no items changed. Failed or cancelled refreshes publish no ID.
+- <csr-id-cc65feda9606e8121db1722c6a600ae6091251df/> add `Repository::relocate()` for main and linked checkouts and bare repositories
+  <!-- agent -->
+  Consume the repository to release open handles before renaming it.
+  Moving a linked checkout leaves its registration in place, whereas
+  moving the common directory requires updating every linked checkout.
+  Reject moves that would overwrite a destination or carry another
+  checkout along. Reopen at the destination after success.
+- <csr-id-2e622b7d888c35c8da4ee006775bdff9c17a561f/> infer clone destinations from the original URL path
+  <!-- agent -->
+  The CLI treated the decoded URL path as a local filename. For a source
+  ending in `repo/.git` it picked `.git` instead of `repo`, and a bare clone
+  of `repo` missed the `.git` suffix.
+  
+  Expose `clone::destination_from_url()` and use it in `gix clone` when no
+  directory is given. Start with `Url::repository_basename()`, append
+  `.git` for bare clones, then fold whitespace and control characters
+  as Git does.
+  
+  Require an explicit destination rather than guessing from the host
+  or accepting an unsafe name such as an NTFS or HFS+ alias of `.git`.
+  Apply these checks only to inferred names, not to paths the caller
+  chose explicitly.
+- <csr-id-e5332c6134eccc57aff940af8ce398a32323e7d9/> discard selected worktree changes
+  Add `Repository::discard()` as a high-level operation that makes a small worktree change
+  that also affects the index.
+  It leverages `Repository::clean()` under the hood for untracked files, and the chckout
+  plumbing otherwise.
+  It's a good proxy for future worktree adjusting operations like `reset()`.
+  
+  <!-- agent -->
+  Tix discard used separate Git subprocesses to restore tracked changes or
+  remove additions. Give it a native repository operation so selection can
+  stay in Tix while worktree and index updates follow gitoxide's rules.
+  
+  Add selected checkout and file removal in `gix-worktree-state`, retaining
+  the whole index for attribute resolution. Validate paths before writes
+  and replace only ordinary files and symlinks, leaving directory
+  obstructions and hard-link aliases intact.
+  
+  Resolve HEAD and the index under the repository's index lock. Use native
+  cleanup for literal untracked scopes, with the locked index and the
+  existing protections for ignored paths, nested repositories and linked
+  worktrees. Exercise the new API and keep the Tix discard regression
+  tests on the same UI entry point.
+- <csr-id-5cfbe09b3c1a93ec7aaac85438e07abe82de0521/> expose worktree cleanup planning and execution
+  Bringing this into `gix` makes sure we get the necessary tests,
+  which also helps `gix-dir` and `gix-pathspec` to remain capable enough
+  to support it, as a major Git function related to `discard` (restore + checkout).
+  
+  <!-- agent -->
+  Applications using `gix` need to inspect proposed removals before deciding
+  whether to apply a cleanup. Move candidate selection and removal into
+  `Repository::clean()` so the library and `gix clean` use the same plan.
+  Keep the CLI's preview and diagnostics in `gitoxide-core`.
+  
+  Recheck eligibility before deleting so changes to the index, ignore
+  rules, or linked worktrees can invalidate a plan. Cover planning, actual deletion, stale plans,
+  and cancellation in `gix`, and exercise the CLI in journey tests.
+- <csr-id-c2e72b88b8378b07beab2a73a4c6bb73b485ead8/> expose implicit strings in configuration snapshots
+  <!-- agent -->
+  Add `Snapshot::string_implicit()` and `Snapshot::strings_implicit()`
+  so callers can distinguish bare settings from explicit empty strings.
+  The singular accessor returns the last occurrence and the plural
+  accessor returns every occurrence in order.
+  
+  Cover both accessors with repeated CLI overrides, including a bare
+  setting that follows an explicit empty string.
+- <csr-id-488ed297bd769821ef4af6b1b22b562bdc1cdade/> configure object and entry size limits by trust
+  <!-- agent -->
+  Use separate settings for inflated pack entries and whole objects.
+  Apply a 64 MiB default to each limit under reduced trust and leave
+  both unset under full trust. Only trusted configuration may override
+  these defaults. Accept Git size suffixes and let zero disable a limit.
+  
+  Pass the policy to the object store and use it for standalone pack
+  index verification without opening a repository. Keep this policy
+  independent of `core.bigFileThreshold`.
+  
+  Cover trusted overrides, untrusted local settings, reopen and path
+  reconstruction, and CLI rejection of oversized objects and entries
+  through loose stores, pack indices, and multi-pack indices.
+- <csr-id-429ecb71635527c22b557606daa2bd18780bb073/> apply configuration overrides based on repository trust
+  In the veign of allowing to set open options for sub-repositories,
+  this is needed for additional control in reduced-trust environments.
+  
+  <!-- agent -->
+  Applications need to reduce resource use and implicit allowances when
+  opening repositories they do not fully trust. Provide an opening policy
+  callback that can inspect the resolved configuration and final trust,
+  including changes due to `safe.directory` and checkout ownership.
+  
+  Append the assignments as commented `Source::Api` entries after file,
+  CLI, API, and environment configuration, before caching settings or
+  creating the object database. Keep the callback in the opening options
+  so reloads and related repository opens compute their own overrides.
+  
+  Leave the configuration as resolved for full trust. For reduced trust,
+  disable object and delta caches, use one worker where configurable, and
+  set conservative transport, replacement-ref, recursive fetch, and
+  verification options. Some Git settings are recorded for future support.
+  Callers can replace the default policy through the builder.
+- <csr-id-5fa1d71913791fa8378ffbf99f1d3d7dd1fdffec/> resolve inherited submodule branches
+  <!-- agent -->
+  Callers implementing a remote submodule update get an inheritance
+  marker from `Submodule::branch()` for `branch = .`. They need the
+  superproject's current branch name to select the submodule's remote
+  tracking ref.
+  
+  Add `Submodule::resolved_branch()` to apply configuration overrides and
+  resolve the selector against the superproject's `HEAD`. Follow Git's
+  `submodule update --remote` behavior for unborn and detached
+  superprojects, and use the remote `HEAD` when the setting is absent.
+  
+  Test the selected commit against Git on SHA-1 and SHA-256, including
+  both directions of override between a name and `.`.
+- <csr-id-5508ec70de0e9f46c43b67084b20e74fc9a6acf1/> add scoped configuration section filter overrides
+  This is motivated by `starship` that needs to be able to trust remote
+  configuration for display. In future it will just override the configuration
+  filter with something that is more lenient, without changing the actual
+  trust level.
+  
+  <!-- agent -->
+  Callers inspecting an already-open repository may need to admit specific
+  configuration sections without reopening it or raising its trust level.
+  Swapping the filter alone would leave cached values such as URL rewrites
+  computed under the previous policy.
+  
+  Add `Repository::with_config_section_filter()` and a guard that dereferences
+  to `&Repository`. Apply the filter and refresh derived configuration on an
+  isolated handle, so dropping the guard discards the override without
+  changing the original handle or its caches.
+  
+  Test that the scoped filter affects both a tracking-ref lookup and cached
+  URL rewrites, while the original handle keeps its filter and cached values.
+- <csr-id-874489defaf35388292b4c2a8747affe0a9b7c54/> expose upstream ahead/behind counts
+  <!-- agent -->
+  Starship needs ahead/behind counts for the checked-out branch without
+  resolving upstream refs or walking commit history itself. Expose that
+  query as `Repository::head_ahead_behind_counts()` and let callers
+  query a branch without checking it out via `Reference::ahead_behind_counts()`.
+  
+  Use only the local refs, commit history, and tracking metadata allowed
+  by the configuration section filter. Return `None` when there is no
+  usable upstream or when `HEAD` is detached or unborn. Compare counts
+  against `git rev-list --left-right --count` and cover filtered and
+  invalid tracking configuration.
+
+### Bug Fixes
+
+- <csr-id-3d47135ca84aac577361b54830d11a93a40aa025/> reject blocked ancestors of additional watch paths
+  <!-- agent -->
+  On Windows, querying a child below a file can report a missing path rather than
+  a non-directory parent. Walking past that file registered a higher directory
+  and incorrectly reported healthy coverage. Keep ordinary file targets valid, but
+  reject a file encountered as an ancestor.
+  
+  The existing subscription recovery test failed on Windows before the change and
+  now passes unchanged on Windows and macOS.
+- <csr-id-7e17b5657b05422fc006e737b087410f41a74b2d/> reconcile worktree directories according to event scope
+  <!-- agent -->
+  A recursive registration does not rule out a coarse polling event. Conversely,
+  a shallow watch can already supply independent child notifications for the
+  directory itself. Consume redundant directory hints before they become status
+  scopes, without guessing the identity of an unknown write from a subsequent
+  stat.
+- <csr-id-d17058ade6b995d0896cc0d4c0f475b5e5a3933e/> avoid refreshing Git metadata for covered directory timestamps
+  <!-- agent -->
+  Directory metadata updates from the worktree root or Git directory can trigger
+  a full repository refresh even when no Git input changed. Consult the actual
+  watch inventory before classifying those hints, retaining explicit application
+  subscriptions, untyped file writes and changes outside child coverage.
+- <csr-id-55b5fe89cb9e53ce39e7c840ad808d4ba2abd1eb/> honor event scope for additional monitor paths
+  <!-- agent -->
+  A polling backend can see only a directory timestamp change when a file is
+  replaced with its timestamp intact. Only discount parent hints when children are
+  independently watched and the event promises separate notifications.
+  
+  Exercise WAL creation and removal without requiring status monitoring on
+  Windows, and include the incremental directory test in the status selection.
+- <csr-id-6dadeefd810cb88eb6131ebfb4c3c2e5c96b7428/> don't report `additional_paths` on Windows if only their neighbours changed
+  `RepositoryMonitor` takes each event for a parent directory of an additional
+  path as a change to that path. On Windows, creating or removing an entry also
+  reports a `Modify` event for the directory it is in. So an application that
+  watched one file was told that it changed each time another file was created or
+  removed next to it.
+  
+  On Windows, a `Modify` event without a known `PathKind` no longer matches
+  additional paths below the directory it names if that directory is watched itself,
+  as its entries then have events of their own. The event still counts for a
+  directory that isn't watched: with `.git/a/b/file`, renaming `b` only reports a
+  modified `a`. All other events for a parent, like its rename or removal, still
+  count as well.
+  
+  Polling, as used for network drives, has no event for a file that is replaced by
+  one with the same size and modification time, so that is no longer noticed.
+  
+  Other platforms keep the previous behaviour. With `kqueue`, the event for the
+  directory can be the only one there is.
+- <csr-id-0775d19dd0fd6c116756ca71fc59a5685766a1e5/> honor `safe.directory=.` at the repository root
+  <!-- agent -->
+  Git permits `.` so callers can trust the current repository without
+  also trusting a parent found by upward discovery. Resolve the literal
+  `.` against the working directory supplied for opening, not the process
+  directory. Reject other relative spellings, including `./` and `..`.
+  
+  Cover discovery at and below both worktree and bare repository roots.
+- <csr-id-512d9df40b459facdab61023e084b3939d707909/> resolve `safe.directory` paths strictly before granting trust
+  <!-- agent -->
+  A missing parent followed by `..` could turn an unresolvable entry into an
+  approval. Use Git-style resolution for both sides instead of retrying with
+  progressively weaker checks. Ignore unresolved entries and reject unresolved
+  candidates even with `*`. Compare ordinary and verbatim Windows spellings alike.
+- <csr-id-2addb4c6ff63cd47fc7e507fb0c37524f73f6904/> match `gitdir` includes against each worktree’s Git directory
+  <!-- agent -->
+  A linked checkout shares its configuration with the primary checkout.
+  Passing the common directory to the matcher made both select the primary
+  checkout’s settings. Pass the private Git directory and compare both
+  checkouts with Git.
+- <csr-id-01640268841f1180a1390d43c5ec535d2540bb89/> reject bare `core.checkRoundtripEncoding` in strict mode
+  <!-- agent -->
+  `git_config_string()` rejects a bare key, including when an explicit
+  value appears later. The old lookup silently skipped bare keys and
+  could substitute the default or an earlier value.
+  
+  Read the trusted occurrences with the implicit string accessor and
+  reject a missing value in strict mode. Lenient mode keeps the last
+  explicit value or the default. An explicit empty list disables checks.
+  The `round_trip_encoding` tests compare strict acceptance with Git
+  2.54.0 and cover lenient fallback and the missing-value diagnostic.
+- <csr-id-47514f8942d307bcf70200ac397b77f0adcd4ae4/> match Git's `core.eol` parsing for checkout
+  <!-- agent -->
+  Git's `environment.c` matches `core.eol` keywords case-insensitively.
+  A bare key or an unknown value clears any earlier mode and checkout
+  uses the native line ending.
+  
+  Resolve the last occurrence with `string_implicit()` and apply the
+  same rules in the pipeline. Explicit EOL validation still reports
+  unknown values to configuration editors.
+  
+  Compare checkout bytes with `git cat-file --filters` after both `lf`
+  and `crlf` overrides so the reset is exercised on every platform.
+  The `eol` integration-test group passes.
+- <csr-id-65956946ee8a1d30aacc1cb975292ed21b2bed70/> honor a bare `core.autocrlf` key
+  <!-- agent -->
+  Git treats a bare `core.autocrlf` as true through `git_config_bool()` in
+  `environment.c`. The string accessor skipped it, leaving CRLF in Git
+  blobs or falling back to an earlier explicit value.
+  
+  Use `strings_implicit()` to parse occurrences in order through the key
+  converter. A bare key enables conversion and an explicitly empty
+  value disables it. Strict mode rejects an invalid earlier value, as
+  Git does. Lenient mode retains the final value's behavior.
+  
+  Regression tests compare clean bytes and the acceptance of an invalid
+  earlier assignment with Git 2.54.0. The `autocrlf` test group passes.
+- <csr-id-48da9e37371d9672f09de37488ac28002a449277/> parse bare `core.safecrlf` and mixed-case `warn`
+  <!-- agent -->
+  Git enables the round-trip check for a bare `core.safecrlf`, and
+  `environment.c` compares `warn` case-insensitively. Parse trusted
+  occurrences in order so strict mode also rejects overridden errors.
+  
+  Compare the resulting modes and staging exit status with Git. Exercise
+  the bare key in the read-side fixtures as well.
+- <csr-id-f64374768ae597e698d679a6cdc84dda82ef76e3/> preserve indexed CRLF when preparing worktree contents for blame
+  <!-- agent -->
+  After enabling `core.autocrlf=input`, `gix blame` attributed every
+  line of an unchanged CRLF file to the worktree. Without the index
+  blob ID, the clean filter could not tell that Git had already stored
+  the file with CRLF.
+  
+  Pass the indexed blob ID to the diff cache so automatic conversion
+  can preserve existing CRLF. Skip the staging round-trip check for
+  this read-only operation, as Git does. Expose `Pipeline::options_mut()`
+  so callers preparing unsaved buffers can do the same.
+  
+  Compare line attribution with `git blame` for LF and CRLF index
+  entries, including one that differs from `HEAD`. Check that blame
+  does not warn about staging, and compare the buffer example with
+  `git blame --contents` under `core.safecrlf=true`.
+- <csr-id-44372d204c746bc725e0146ea85d5a4cc3e33d80/> pass dangling SSH revocation-file symlinks to the verifier
+  <!-- agent -->
+  When `gpg.ssh.revocationFile` points to a dangling symlink, `Path::exists()`
+  follows the link and reports the list as missing. Omitting `-r` then lets
+  an otherwise trusted signature pass without checking revocation.
+  
+  Use `symlink_metadata()` to inspect the directory entry, as Git does with
+  `lstat`. Skip a missing entry, but let `ssh-keygen` reject an unusable list.
+  Keep this policy local to verification: `:(optional)` still checks the
+  target during path resolution and ignores a dangling link.
+  
+  Verified both cases against Git 2.54.0. Exercise them from a subdirectory
+  with an unrelated file of the same name to rule out a check in the wrong
+  directory.
+- <csr-id-d9fdf52b5c72b49966c15f634dd52b72d03b73b0/> honor repository-relative SSH revocation files
+  <!-- agent -->
+  Applications can verify a repository's commits without changing the process
+  working directory. With a relative `gpg.ssh.revocationFile`, verification
+  checked that directory for the file and could accept a signature from a
+  revoked key whose revocation was recorded in the repository.
+  
+  Resolve the revocation path before checking for its existence, using the
+  same repository-relative path to check the file and pass it to the verifier.
+  This preserves verification when the resolved path is missing.
+  
+  Git 2.54.0 rejected the revoked fixture key from the worktree root and a
+  subdirectory, and warned and accepted the signature with a missing list.
+  In Git b8df996a24bc, `verify_ssh_signed_buffer()` checks the same path it
+  passes to `ssh-keygen`. The read-only regression fixture uses a plain
+  revoked-public-key list. Before the fix the regression accepted the revoked
+  key. After the fix all 23 commit integration tests passed.
+  
+  Supersedes https://github.com/GitoxideLabs/gitoxide/pull/3443
+- <csr-id-d1d973ba78ba989f82a7ad8c74b865631f72a499/> refresh status when unreadable attributes fall back to the index
+  <!-- agent -->
+  A regular `.gitattributes` file can be statable but unreadable on Unix.
+  `gix-attributes` treats a permission denial as an absent file, so changing
+  only the indexed rules can affect neighboring files even though the
+  worktree copy still exists.
+  
+  Consult the attribute loader before limiting a refresh to that file.
+  Exercise the fallback with a tracked CRLF file whose status depends on
+  the indexed text conversion rule.
+- <csr-id-79e7b4498822fbf78b2b19f0791eac490869a9df/> watch external Git configuration in repository monitors
+  <!-- agent -->
+  Repository monitors already use Git's resolved configuration sources,
+  but they dropped configuration files outside the checkout and Git
+  metadata directories. This left open Tix sessions displaying stale
+  author aliases after edits to the user's Git config.
+  
+  Keep external configuration sources in the built-in coverage and use
+  the existing file-name watcher for them. Publish configuration
+  invalidations through the normal metadata and status paths, and verify
+  subscriptions after registering new configuration names. This covers
+  atomic file replacement and rediscovery of includes, including ones
+  that are still missing when first referenced.
+- <csr-id-aa3ca7d7b8fe2e9e5db4485a23f5d50f20f5539e/> apply protected bare-repository policy before bootstrap
+  <!-- agent -->
+  Malformed local config can otherwise mask a strict discovery rejection. Resolve
+  protected config before reading repository config and set initial trust for
+  inspection before loading repository-local sections.
+- <csr-id-3ff623e5cd1fba230408663ee0228dcccfa5b4df/> match bare discovery exemptions on the resolved path
+  <!-- agent -->
+  An empty relative discovery path denotes the captured working directory. Resolve
+  it before checking whether any ancestor is a Git administration directory, so a
+  nested .git component cannot hide an outer exemption.
+- <csr-id-88dd307e7ce9099c11226ce1a8c62b29291a6e09/> resolve relative config sources from the captured directory
+  Discovery may run relative to a directory other than the process CWD. A config
+  source selected with a relative path must come from that same directory, as it
+  would when Git runs with `-C`.
+- <csr-id-17b8a26a7d2b2b721372e54090968306c595819f/> resolve CLI includes between the surrounding assignments
+  <!-- agent -->
+  Protected configuration can come from a file named by a Git command-line
+  override. Include CLI assignments in the same resolution pass as file and
+  environment configuration, with the context available to each load.
+  Keep each assignment in its own section so a later override takes effect
+  after the include, just as it does with Git’s `-c`.
+- <csr-id-f5b53be0dfc5dbdc723b5c9a8201025bbf058d3b/> match `hasconfig` URLs across file and environment sources
+  <!-- agent -->
+  Git considers remote URLs from both files and the environment when
+  evaluating `hasconfig:remote.*.url`. Resolving includes separately meant
+  a condition in one source missed URLs in the other. Append environment
+  configuration before resolving includes, and compare both directions
+  and the resulting include order against Git.
+  
+  Only the existence of a matching URL matters. Search indexed remote
+  sections directly to avoid the quadratic cost of restoring section
+  order. When an include comes last, append its sections without scanning
+  all preceding sections for each insertion.
+- <csr-id-3bdbc27009874ae94f5311f841ffecbdfad110db/> resolve repository safety settings without repository context
+  <!-- agent -->
+  A repository can supply data that activates a conditional include
+  from protected configuration during a normal config load. Resolve
+  `safe.directory` and `safe.bareRepository` independently from that
+  context so repository data cannot change either policy.
+- <csr-id-47f202a5f35104c70dc42d34d54d73e527d2aa82/> restrict `safe.directory` wildcards to descendants
+  <!-- agent -->
+  A rule ending in `/*` approves repositories below its base. Require
+  a nonempty relative path so the base itself needs its own approval.
+- <csr-id-7fc7bcda3cef7392f52c41aa3c85596140bb40cb/> honor command-scope `safe.directory`
+  <!-- agent -->
+  Git treats command configuration as protected. Let these settings
+  approve a repository while continuing to exclude repository-local
+  values from the allowlist.
+- <csr-id-1ec595dfa0107731dafb8ad3d64a1afcb514131a/> check ownership of the anchored worktree
+  <!-- agent -->
+  A relative worktree override belongs to the captured working directory. Anchor
+  it before ownership and safety checks so strict opening evaluates the same
+  checkout the repository will use.
+- <csr-id-49cde6c6fd6d1fffb889da7ec778d9399a9a00a1/> respect worktree permissions for opens selected by `GIT_DIR`
+  <!-- agent -->
+  Reading `GIT_WORK_TREE` before the opening options are known can make
+  a denied override supply a checkout. Let worktree selection and the
+  final ownership check use the permission-checked configuration.
+- <csr-id-959e06a7f84d07c46a926e87d8e35c3c0de4bca9/> determine trust separately for each related worktree
+  <!-- agent -->
+  The private Git directory and checkout can have different ownership
+  from the current worktree. Derive trust from the paths being opened
+  instead of carrying over the current worktree’s trust.
+  
+  Include an accessible inferred checkout before calling the linked
+  worktree callback. Opening still checks the effective checkout, which
+  can differ from the inferred one.
+- <csr-id-47cc818727142468ed4492dbff9a670d6a36a788/> open discovered paths relative to the configured working directory
+  <!-- agent -->
+  Discovery can return a relative Git directory or checkout. Opening it
+  from the process working directory could select a different repository
+  than the one discovery checked. Anchor both paths to `Options::current_dir`
+  when supplied, as Git does with `-C`.
+- <csr-id-49b5f1f01cc03cc680cf6ed9561f04f2fb70871d/> ignore nonmatching environment ceilings by default
+  <!-- agent -->
+  An inherited `GIT_CEILING_DIRECTORIES` setting could make otherwise
+  valid repositories undiscoverable when no entry was an ancestor.
+  Git's `t1504-ceiling-dirs.sh` verifies that an unrelated ceiling does
+  not limit its search.
+  
+  Default the convenience discovery APIs to lenient ceiling matching.
+  
+  A regression verifies that the convenience APIs discover the repository
+  and that an explicit strict policy continues to report a validation error.
+- <csr-id-5ad979a9e876df04769f0a2e0c245749a4dca302/> retain object-store defaults in `into_sync()`
+  <!-- agent -->
+  The resolved configuration survives conversion, but direct users of
+  `ThreadSafeRepository::objects` were creating handles with the original
+  store defaults. Carry the active handle defaults into the thread-safe
+  store so in-memory overrides also apply to these handles.
+  
+  Separate the defaults from the shared ODB state so converting one
+  repository keeps the loaded pack catalog and leaves other handles'
+  settings independent. Use the opening refresh mode as the initial
+  default so an unchanged repository keeps its original store.
+- <csr-id-e4539f65437041ed6606a2aa4c2cb3c2351045e0/> honor fsync settings for config transactions
+  <!-- agent -->
+  Replace the unconditional sync introduced by `71be1f61b8`. Resolve the
+  sync policy before opening a configuration transaction and sync the lock
+  file using the selected method when the `config` component is enabled.
+  Report writeback failures with the resource path before replacing it.
+- <csr-id-b97a2382748c6415d33fba40ff1f7309829c518d/> check lockfile close before publishing updates
+  <!-- agent -->
+  Callers that finish writing before publishing a lockfile can surface delayed
+  write errors before replacing the original. Use `File::commit_closed()` for
+  config, index, ref, shallow, worktree, and CLI writes that fit this pattern.
+  
+  Raise the dependency floors so downstream lockfiles pick up this API and
+  its checked-close behavior. Callers require `gix-lock 27.1.0`, which requires
+  `gix-tempfile 27.0.1` and `gix-fs 1.1.0`. CLI and Tix callers require
+  `gix 0.91.1` for the re-export.
+- <csr-id-71be1f61b8833a756dc4905c7f931e4818417f30/> flush a configuration file to disk before it replaces the original
+- <csr-id-f5ea074729c0f603b0540796e1a0dd81b1f719fa/> identify untyped worktree writes using existing file metadata
+  <!-- agent -->
+  Windows reports saves without an object type. Status rescans the affected paths,
+  but clients such as GitButler count file activity directly from notifications,
+  even when status does not change.
+  
+  Reuse the directory check for exact create, modify and rename paths before
+  merging hints. This needs no extra lookups and leaves missing paths, removals
+  and widened scopes conservative.
+- <csr-id-e51b6da38e6310855dd096850f5039a9bfd95e5d/> name the right replacement for `Remote::push_url_without_url_rewrite()`
+  Its deprecation note has recommended `with_push_url_without_rewrite()`
+  since the deprecation was introduced in `gix` 0.74.0, but no method has
+  that name. The replacement is `with_push_url_without_url_rewrite()`,
+  which the deprecated method itself calls.
+- <csr-id-08ff46b8a6068f3185f3b5f214fa096e5fb0b556/> default `protocol.file.allow` to `user` like Git
+- <csr-id-e5f3bb8d27a5ec211600c0db6045874857ef8ed6/> honor explicit untracked file modes in status
+  <!-- agent -->
+  A caller reported that `UntrackedFiles::Files` returned an empty status
+  when `status.showUntrackedFiles=no`. `Repository::status()` discarded the
+  directory walk options before the caller could override the default.
+  
+  Retain the repository's walk options when configuration disables the
+  walk. Explicit `Files` and `Collapsed` requests can use them, and linked
+  worktree removal can use the same override for its dirty check.
+  
+  Git 2.54.0 lists files with `git status --porcelain -uall` and collapses
+  directories with `-unormal` under the same configuration. Git's
+  `builtin/commit.c` applies the command-line mode after loading config.
+  
+  The extended regression test reproduced the empty result before the
+  fix. It passed with `status,revision,sha1` and default features disabled.
+  All 119 status-related integration tests passed with `status-monitor`,
+  including protection of untracked files during worktree removal.
+- <csr-id-04a8e3f5a3c223d0a88179b4e16f50051b500a8e/> preserve the selected Git directory and checkout on reopen
+  <!-- agent -->
+  Following up on the submodule watch loop exposed two ways reopening
+  can select a different repository or checkout.
+  
+  Serial submodule status and fetch negotiation already know the Git
+   directory to open. Probing for a nested `.git` first could hide a
+  changed gitlink through unrelated ignore settings or skip the tips of
+  an alternate object store. Use `open_path_as_is(true)` for both.
+  
+  Even the right Git directory can imply the wrong checkout when a
+  gitfile points into another worktree. Keep the originally inferred
+  checkout as a fallback for `reload()` and `reload_with()` so refreshed
+  configuration still takes precedence.
+- <csr-id-de2a2c66f88a926d62e0d35fbf6c2748f2e47a01/> keep submodule watches on the checkout selected by its gitfile
+  <!-- agent -->
+  Exposing the generated Gitoxide fixtures to `gix watch status` kept a core
+  busy even after discovery finished. The `listed-gitfile-worktree-inference`
+  fixture checks out at `d`, but its gitfile points at `.git/target/.git`.
+  Verification inferred `.git/target` when reopening that directory. Status
+  rediscovered `d` and installed a new monitor, which needed verification
+  again. Each switch could rebuild the entire pooled watch set.
+  
+  Use the same checkout-preserving reopen as monitored status snapshots.
+  Check that verification reaches healthy coverage and an idle poll interval
+  while status still sees the modified file in `d`.
+  
+  The regression test previously returned a zero timeout indefinitely. On
+  macOS with 662 nested projects exposed, CPU usage after discovery fell
+  from a sustained 100% to around 12% including retries for broken fixtures.
+- <csr-id-794a5ed3397f66f39461e61c38df6cba31db1638/> strip trailing /.git from URLs and reject .git worktree destinations
+  When deriving a default clone destination directory from a URL without an
+  explicit target path, strip any trailing /.git segment from the URL path
+  component (after separating HTTP/HTTPS query and fragment suffixes) before
+  extracting the repository basename, matching Git's guess_dir_name behavior,
+  and validate the derived name with gix_validate::path::component.
+  
+  Also reject Kind::WithWorktree clone destinations whose final component
+  aliases .git (including case-folded, HFS+ ignorable-codepoint, and NTFS
+  8.3/trailing-dot variants) in gix::clone::PrepareFetch::new so a worktree
+  clone cannot materialize tracked files into a .git directory.
+- <csr-id-a489c28c5c847b40535317b3a42f732332a79a81/> match gitlinks with literal directory pathspecs
+  <!-- agent -->
+  `Pathspec::index_entries_with_paths()` treated each index entry
+  as an ordinary file. As a result, `sub/` omitted the gitlink at
+  `sub` even when the index contained it. Pass the entry's submodule
+  mode to the gitlink-aware pathspec matcher and cover the result
+  directly through the iterator.
+- <csr-id-06e9798418b88777f958e9098105bc1a1f08d45f/> resolve relative `core.excludesFile` and `core.attributesFile` against the worktree root
+  Git changes into the top of the worktree during setup, so a relative
+  `core.excludesFile` or `core.attributesFile` is read from the worktree root,
+  no matter which subdirectory `git` is invoked from. `gix` resolved these paths
+  against `Repository::current_dir()` instead, so opening a repository from a
+  subdirectory looked for the file there, didn't find it, and silently dropped
+  its patterns. With `core.excludesFile = .my-ignore`, `git status` in `sub/`
+  treats the listed files as ignored, while `Repository::excludes()` opened from
+  `sub/` does not, so a directory walk or status from there reports them as
+  untracked.
+  
+  A likely downstream instance is in `starship`, whose `git_status` module
+  showed untracked files that `git status` didn't, for a user whose
+  repository-local `core.excludesFile` was set to `.mygitignore`
+  (https://github.com/starship/starship/issues/6881#issuecomment-3252566332).
+  The comment doesn't say which directory the prompt was in, so this is the
+  most plausible cause rather than a confirmed one.
+  
+  Now `Repository::excludes()`, `attributes()`, `attributes_only()`,
+  `attribute_global_paths()`, checkout options and notification dependencies
+  resolve these files against the worktree root, and keep using the current
+  directory for bare repositories, as Git does.
+- <csr-id-2024db3ecc2a2052ece8a9c55273700354d0395c/> report unavailable clean filters in status
+  <!-- agent -->
+  Starship uses `gix` status to count worktree changes. When reduced trust
+  hides a clean filter, comparing the raw worktree bytes can turn a clean
+  file into a reported modification. A missing or unusable filter program
+  can make the same comparison inconclusive at full trust.
+  
+  Status requires the named clean filter when comparing worktree contents.
+  A size difference alone is insufficient for these paths. Tracked files
+  and rewrite candidates report a path-specific error through the existing
+  status error route. This lets callers keep scanning and prevents an
+  incomplete scan from refreshing the index.
+  
+  Git's `convert_to_git()` in `convert.c` permits raw input when an optional
+  filter cannot run. The regression fixture records that baseline. Keep
+  that policy for general conversion and opt in to strict cleaning for
+  status.
+- <csr-id-d2bf5cdcce30b06188a212577df781325b33f606/> validate normalized HTTP(S) credential URLs
+  <!-- agent -->
+  `Snapshot::credential_helpers()` accepts mixed-case schemes as
+  remote-helper URLs before normalizing them for credential lookup. A
+  malformed escape such as `%zz` can survive normalization and then cause
+  the cascade to fail before it invokes a helper.
+  
+  Validate the serialized HTTP(S) action URL during setup so callers get
+  the error before receiving an unusable action. Leave transport dispatch
+  case-sensitive and credential matching based on the original URL.
+- <csr-id-8447ab815361140d97bfcf99a5a69d4f48dbc224/> honor local attribute edits during discard restores
+  <!-- agent -->
+  An unstaged `.gitattributes` edit can change how Git restores a path.
+  Discard previously read the index rules first, so it could restore
+  LF even when the worktree rules called for CRLF.
+  
+  Prefer worktree attributes during discard. Use the target index for
+  selected attribute files so their rules apply to the whole batch
+  regardless of checkout order. Include removals in the selection so an
+  attribute file absent from the target contributes no rules.
+  
+  Compare index and HEAD restores with `git restore` under an unstaged
+  CRLF rule. Also check that restoring `.gitattributes` in the same
+  batch as a text file applies the target LF rule.
+- <csr-id-469fa7873c7ab2aa85916287ee7c0a2d62f32e3a/> lock the target of a symlinked index during discard
+  <!-- agent -->
+  Git coordinates updates through the target lock. Read the resource returned by
+  that lock and protect its lock path during cleanup so discard can commit without
+  replacing the configured symlink.
+- <csr-id-bb2beab5cb29edb21e7def248ef8bf579a0ac0be/> guard discard against collapsed sparse directories
+  <!-- agent -->
+  A path hidden by a collapsed sparse directory can look untracked, while a HEAD
+  restore can insert a duplicate beside the directory entry. Reject overlapping
+  batches before mutation and keep the sparse index when discarding disjoint
+  paths.
+- <csr-id-27294b8ac006e3352f4bf78c860b06ea6ae69ffb/> resolve exact worktree paths and validate backlinks like Git
+  <!-- agent -->
+  A forgiving exact lookup could match a path only after erasing a
+  missing parent, or fail because an unrelated registration could not
+  be resolved. Keep the unique suffix lookup first, then resolve exact
+  paths strictly and skip registrations that do not resolve. Keep
+  reporting ambiguous matches rather than choosing one arbitrarily.
+  
+  An existing `.git` file could point to the expected path and still
+  refer to an invalid Git directory. Check `HEAD` and the common
+  `objects` and `refs` layout before resolving and comparing its target,
+  as Git does for worktree removal. Apply the same check to deferred
+  checkout without changing how it recreates a missing link or how
+  removal cleans up a missing checkout.
+- <csr-id-a6c17206b8bebb19c331e9ab831f9db6478bb9c9/> skip refs beside alternate object pools during fetch
+  <!-- agent -->
+  An alternate can resolve through a symlink to an object pool under
+  another repository. Fetch negotiation opened that repository and could
+  abort on malformed refs unrelated to the object pool.
+  
+  Match Git's canonical `objects` basename check before opening the parent.
+  The regression compares the fetched tip with Git and verifies that a
+  symlink to a repository's `objects` directory still supplies its tip.
+- <csr-id-5b12a4cdece058ebc5694e1b660aafae6a319ca7/> use the current Windows drive for rooted core.worktree paths
+  <!-- agent -->
+  A repository on another drive can redirect a drive-less rooted
+  `core.worktree` value when the path is joined to the Git directory.
+  Git uses the current drive for these rooted paths.
+  
+  Anchor the path to the drive of the captured current directory.
+- <csr-id-c7c40ea485c2f7636221da503b6dfd49fe9c0953/> use the resolved Windows working directory for repository prefixes
+  <!-- agent -->
+  A Windows worktree root can resolve to a long name while the captured
+  working directory still uses its short alias. That mismatch makes
+  `Repository::prefix()` lose the directory prefix used by commands such
+  as `clean`. Resolve the working directory when opening the repository
+  so both paths use the spelling on disk.
+  
+  Compare resolved paths in the worktree listing, removal, and ceiling
+  directory tests. Exercise exact worktree lookup through `missing/..`,
+  which native Windows lookup can normalize away. Use Git's recorded
+  lookup result to decide whether an alternate through such a detour
+  belongs in the expected object database list.
+- <csr-id-ce74796f836fc13b57de558cea4e62f444cb9ac9/> preserve object refresh overrides across unrelated config edits
+  <!-- agent -->
+  
+  `apply_changed_values()` unconditionally restored the configured object
+  refresh policy on every configuration edit and rollback. This discarded runtime
+  overrides such as `refresh_never()` even when `gitoxide.objects.refreshAfter`
+  had not changed.
+  
+  Track the parsed refresh policy across each configuration replacement and apply
+  it to the live handle only when that value actually changes. Cover both applying
+  and explicitly rolling back an unrelated edit.
+- <csr-id-21890b81ee23264cef8025143bf47cc37d3b93aa/> match credential URL hosts without regard to case like Git
+  gix-url no longer lowercases the host of non-HTTP URLs (it keeps the
+  case Git hands to transports like ssh verbatim), so a lowercase
+  credential.<url> pattern would stop matching mixed-case remote hosts.
+  Fold ASCII case on both sides in host_matches(), mirroring Git, which
+  lowercases the host of the configured pattern and the request URL
+  during URL normalization (urlmatch.c url_normalize_1(), rule 1) before
+  comparing hosts; scheme and path matching stay as they were.
+- <csr-id-39234c0d9fd8d2ed2554f7225eb90ddafce7896f/> reject unknown repository extensions in format version 1
+  <!-- agent -->
+  A format-v1 repository can declare extensions that change how Git
+  interprets its data. Opening one while ignoring an unfamiliar extension
+  can direct operations at the wrong data or storage location.
+  
+  Check the shared repository config during open and name the extension in
+  errors. Match Git's distinction between unknown keys in v0, recognized
+  v1-only keys in explicit v0, and repositories that omit the version.
+  Continue allowing known extensions that use supported layouts, including
+  metadata access to standard reftable repositories.
+- <csr-id-e9e8d2cd6272371a3bc077822679e3fc7f0336af/> refuse repositories with `extensions.compatObjectFormat`
+  When `extensions.compatObjectFormat` is set, Git stores a second ID for
+  every object it writes, computed with the compat hash algorithm.
+  
+  gix doesn't support this, but it still opened such repositories and
+  wrote objects without that second ID, which breaks Git who can't
+  commit anymore on top of the gix commit.
+  
+  To reproduce with a Git 2.56.1, let gix write a commit on top of HEAD
+  (any number of methods can be used to create it):
+  
+  ```sh
+  git init --object-format=sha256 repo && cd repo
+  git config extensions.compatObjectFormat sha1
+  git commit --allow-empty -m one
+  gix merge tree --message two --update-head HEAD HEAD HEAD
+  git commit --allow-empty -m three
+  ```
+  
+  The `gix` command succeeds, but the last `git commit` fails with:
+  fatal: failed to write commit object
+  
+  Refuse to open these repositories instead, the same way Git refuses
+  repositories with extensions it doesn't support.
+- <csr-id-b210b609992f63b8318bc1a22cf6abb3c49fa647/> reject padded `gpg.minTrustLevel` values
+  <!-- agent -->
+  Git compares configured trust names case-insensitively, without trimming
+  the parsed value. Reject quoted spaces and non-breaking spaces rather than
+  accidentally accepting a malformed trust threshold.
+- <csr-id-f01ec3010bd56f26caea5cfad13112bc3f05e0db/> match Git whitespace rules for `core.abbrev`
+  Compare `auto` and textual false values verbatim after config parsing, including
+  an explicitly empty value for full-length IDs. Only the numeric path skips
+  leading C whitespace; trailing whitespace remains an invalid suffix.
+- <csr-id-06181f21d62f90ca99b66d7a7cb6768b51bf97e3/> preserve configured credential helper and username values
+  <!-- agent -->
+  Git resets the helper list only on an empty value and honors an explicitly
+  configured username even if it is empty. Do not trim values a second time after
+  config parsing, and carry an empty configured username explicitly through the
+  credential helper context.
+- <csr-id-57168c1315a5ad1186ef4b28989a85d9b28ed3c1/> keep repository open options sendable for serial status
+  <!-- agent -->
+  `OwnShared` becomes `Rc` when parallel plumbing is disabled. Status
+  retains the opening options for submodules, and its plumbing API still
+  requires a `Send` implementation. Store the two already thread-safe
+  callbacks in `Arc` so that configuration builds and runs.
+- <csr-id-e1e3895e7475d54c1f8b2d3cc44284bf93186ea1/> honor mirror remotes in push tracking
+  Adds support for @{push} when no push remote is set and `mirror=true`
+  on the remote that would be used.
+  
+  <!-- agent -->
+  GixPython's GIX-45 shows that when a branch pushes to a mirror and
+  `push.default=upstream`, Gitoxide resolves `@{push}` to the upstream
+  commit. Git can send a different commit when that selector is used in
+  a push refspec.
+  
+  Follow Git's `branch_get_push_1()` precedence: configured push
+  refspecs first, mirror mode second, and `push.default` last. In mirror
+  mode, map the branch's full name through the push remote's fetch
+  refspecs. Read the mirror flag with the same trust filter as the
+  refspecs.
+  
+  Compare the selected ref and commit with Git on SHA-1 and SHA-256,
+  including a separate upstream, mixed-case selectors, push refspec
+  precedence, and a mirror without a matching fetch refspec.
+- <csr-id-1e173bf0491573e3f52b1f3038758c8d7e89363c/> avoid symlink probes during status streaming
+  <!-- agent -->
+  Without a usable `core.symlinks` setting, status and its diff cache
+  can both create temporary links when repository trust is reduced or
+  configuration filtering is enabled. Removing the links can invalidate
+  worktree watchers and schedule another status refresh.
+  
+  Resolve filesystem capabilities from configuration and platform
+  defaults on these read paths. Exercise this branch's status iterator
+  and check the directory timestamp so the regression detects temporary
+  entries even after their removal.
+- <csr-id-2ee206d3b3e8eb803793dd4759ffcd35f65fd4bd/> resolve branch tracking refs without loading remote URLs
+  Instead of constructing remotes internally which can fail on malformed
+  but unrelated fields, read everything directly while applying the usual
+  trust filter.
+  
+  <!-- agent -->
+  A malformed push URL could prevent `@{upstream}` and `gix status
+  --ahead-behind` from resolving an otherwise valid local tracking ref.
+  Resolve fetch and push tracking names from configuration without
+  constructing a remote, while honoring the repository configuration
+  section filter and leaving remote-backed push selection unchanged.
+  
+  For upstreams, use the first configured merge ref and the first
+  matching fetch mapping, honor exclusions, and fall back to the merge
+  ref for the `.` remote when there is no mapping. Check tracking names
+  and revision selectors against Git.
+
+### Performance
+
+- <csr-id-d27548ff400b56c9c8853874d8e4eb28bad52512/> keep Unicode status refreshes scoped by reporting both path spellings
+  <!-- agent -->
+  On macOS, even editing a tracked file with an unambiguous Unicode name
+  triggered a full worktree scan. Searching the whole index for possible
+  aliases also makes each such notification scale with repository size.
+  
+  Follow Git's Darwin listener (`d6d58ff8ab`): retain the native worktree
+  spelling and, when `core.precomposeUnicode` changes it, report the
+  precomposed spelling as well. Apply the same scope limits to both.
+  
+  This is deliberately one-way. Neither a precomposed event nor a manual
+  invalidation implies a decomposed spelling. Document how callers of
+  `invalidate_changes()` can cover both names or invalidate a parent.
+  Compare incremental status with fresh status for edits, untracked
+  files and staging a rename between Unicode spellings.
+- <csr-id-1c4ccea322b012ecccbab08781033f4c22d318d2/> build the resource cache once in `Tree::changes().stats()`
+  `stats()` created a resource cache, and `for_each_to_obtain_tree()` created a second one.
+  In a bare repository, each cache builds an index from `HEAD^{tree}`.
+  Clone the first cache for the tree diff instead.
+- <csr-id-00776f2eb480b5ed292a790b5faec281fe2c5333/> stream the cached `HEAD` tree during staged status comparisons
+  This removes the up to 12ms latency for 400k entries for on-the-fly expansions
+  of the compact representation to a full index, as the compact index
+  can be traversed directly.
+  
+  <!-- agent -->
+  The monitor kept a compact `HEAD` tree between refreshes but rebuilt a
+  full index on every cache hit. This allocated paths and stat fields for
+  every file even when only one staged entry changed.
+  
+  Lend the compact tree to staged collection as a `gix_diff::index::Source`.
+  Decode paths into a reusable buffer and check for cancellation as each
+  entry is visited. Verify that renames and copies from unchanged files
+  retain their original source paths and positions across buffer reuse.
+- <csr-id-599da7e6af026b858a520b120c5dbae9901f047f/> retain a compact HEAD tree between staged status comparisons
+  <!-- agent -->
+  GitButler can keep status handles for several large checkouts. Keeping
+  a materialized `HEAD` index cost 84 MiB for WebKit and 108 MiB for
+  the million-file checkout, including stat fields that are always empty.
+  
+  Keep paths and packed object IDs with modes separately so each can
+  share storage with the index baseline when identical. Use the original
+  validated index on a cache miss and expand the compact tree on a hit.
+  Release the temporary index after staged comparison, before scanning
+  the worktree. Ordinary unstaged saves skip expansion.
+  
+  A release probe checked every path, mode and ID on both clean indexes.
+  Median expansion over nine warm runs took 13.8 ms for WebKit and
+  16.1 ms for the million-file checkout. Neither needs separate HEAD
+  buffers while the index matches. The independent packed trees would
+  take 17.4 MiB and 24.6 MiB respectively.
+- <csr-id-bd0fae8e9bb0e684f4a8e861dc164290b17e48d5/> share compact paths between checkout notifications and status
+  <!-- agent -->
+  GitButler keeps both caches live while users move between checkouts.
+  The notification filter used to allocate a string per tracked file,
+  even though status already retained the same paths in index order.
+  
+  Keep the fixed-size status records separate and reuse an immutable
+  `gix_index::PathList` when the encoded paths agree exactly. A weak
+  reference per checkout lets either consumer release its paths. Folded
+  names, sparse directory keys and duplicate conflict stages can still
+  produce different lists. Leave the materialized HEAD index alone.
+  
+  For the 417,002 WebKit entries, the path list takes 9.08 MiB. With
+  sharing, the two buffers for paths and status records total 34.93 MiB,
+  down from 76.98 MiB before allocator overhead. The corresponding
+  million-file figures are 4.56 MiB and 66.55 MiB, down from 102.15 MiB.
+- <csr-id-52a50a014a052f869a555589a3cb6cdcd141fa25/> narrow global rewrite coverage to worktree candidates
+  <!-- agent -->
+  A single deletion made every retained tracked edit invalidate downstream
+  content caches. Inserting those paths into bounded refresh coverage also
+  meant repeated linear scans and could turn a local edit into full coverage.
+  
+  Without copies, skip pairing until both sides exist and pass only removed
+  sources and file or symlink destinations to the tracker. Cover them before
+  hashing so a late event or a failed projection cannot leave stale content.
+  Copy detection still needs the raw stat-only sources.
+  
+  With 128 unrelated tracked edits and a deletion, the regression test now
+  covers one edited path, then two paths when a destination arrives, and
+  three when another edit causes both candidates to be reconsidered.
+- <csr-id-ed5e46ade1d09e9dc18e7bef6665e625cfae07d2/> limit shallow watch verification to changed worktree branches
+  <!-- agent -->
+  After installing a new shallow watch, the repository monitor walked
+  the whole checkout again to find children created during registration.
+  That left a small directory change expensive even when inotify could
+  preserve all other watches and queued events.
+  
+  Merge local discovery into the existing ignore-aware inventory and
+  revisit the affected branches on the next service pass. Keep broader
+  checks for changes to rules or index coverage and ambiguous paths.
+  
+  Compare monitored snapshots with fresh status after moves and renames.
+  On a Linux checkout of 142,114 WebKit files, 45 directory mutations
+  produced 45 scoped refreshes and no full scans with or without pooling.
+  Before these changes the same workload triggered 115 full scans with
+  pooling and 70 with independent watchers.
+
+### Changed (BREAKING)
+
+- <csr-id-b5df5594fc0572e8928628809b93cfe6c4ba62e6/> require accuracy options on ahead/behind methods
+  <!-- agent -->
+  Callers comparing a branch with its upstream need the same choice as
+  callers supplying two commits: avoid walking shared history for a quick
+  status update, or insist on exact counts even with skewed clocks.
+  
+  Add a final argument to `Repository::ahead_behind_counts()`,
+  `Repository::ahead_behind_counts_with_graph()`,
+  `Repository::head_ahead_behind_counts()` and `Reference::ahead_behind_counts()`.
+  Use `gix::revision::plumbing::ahead_behind_counts::Options { require_exact: true }`
+  to preserve the previous behavior, as status still does here. Use
+  `Default::default()` for bounded lookahead without a commit-graph.
+- <csr-id-61fc6fa51fe6c211f4d156b0044ccb02ce230766/> anchor repository paths when opening
+  <!-- agent -->
+  A repository opened through a relative path should keep working after the
+  process changes its working directory. Anchor the Git directory, common
+  directory, and worktree to the opening directory without canonicalizing
+  them, so symlink-sensitive components keep their filesystem meaning.
+  This removes the need for `Repository::make_paths_absolute()` and lets
+  callers keep their existing repository state instead of rebuilding it.
+  
+  Keep the original spellings separately for display, including in `gix env`
+  and in worktree attribute and ignore diagnostics. Keep using absolute
+  paths for filesystem access and pattern matching.
+  
+  Separate fully qualified path resolution from resolution with a base:
+  `gix_path::realpath()` and `Options::resolve()` now take only `path`.
+  Use `Options::resolve_relative(path, cwd)` when the input might be relative.
+- <csr-id-22f0fa3b2823cb69b91b5e3d3bab076e5a319bfd/> return `TrustedPath` from `Snapshot::trusted_path()`
+  <!-- agent -->
+  A relative `:(optional)` path was checked in the process working directory
+  before the caller could resolve it. From a subdirectory this could silently
+  discard a `gpg.ssh.revocationFile` at the worktree root and let a revoked
+  signer pass verification.
+  
+  Return `config::TrustedPath` instead of `PathBuf` so callers can inspect
+  `is_optional()` and choose where to check the interpolated path. Use
+  `to_absolute_path()` for the directory captured when opening the repository
+  or `to_absolute_path_with_bases()` for an ordered search. Optional paths
+  select the first existing candidate; ordinary paths use the first base
+  without probing the filesystem.
+  
+  Resolve SSH files and `mailmap.file` from the worktree root or bare Git
+  directory. Use the captured directory for `fsmonitor.socketDir` and explicit
+  relative signing programs, and preserve `PATH` lookup for bare names.
+  
+  Regression tests cover verification from a subdirectory, ordered bases,
+  and path resolution after the process changes its working directory.
+- <csr-id-97de81f640874c39dbfea89b1ae132d5ea1afa99/> own repository monitors and application state together in `AsyncRepositoryMonitor`
+  <!-- agent -->
+  A service callback alone left async callers responsible for moving their
+  status handles between workers and avoiding native teardown when idle.
+  Replace the repository-specific async service and shutdown methods with
+  `into_async(state)`, `with_blocking()` and `shutdown()`. Readiness can still
+  be awaited through the borrowed monitor.
+  
+  Keep teardown off the executor even when an idle owner or a completed
+  reply is abandoned. Batch removals from the shared watch pool so dropping
+  a group of handles does not rebuild physical coverage for each one.
+- <csr-id-74c1ec1f8e287b86fac7e51a6959ea9ac0de095d/> accept `Start` in `Repository::blame_file()`
+  <!-- agent -->
+  Zed needs to blame unsaved editor contents against an existing commit.
+  Use the same repository method for both starting points so callers can
+  reuse the repository’s revision graph and diff configuration.
+  
+  Pass `Start::Commit(commit_id)` instead of a bare commit ID, or use
+  `Start::Contents` for filtered contents. Lines introduced only in those
+  contents are attributed to the null ID.
+- <csr-id-6ef94619f2b59ed4c7734ad9998d5d838eea443c/> retain line terminators in blob diff callbacks
+  Diff tokenization includes line terminators, so a change to the
+  terminator alone produces a replacement hunk. Stripping terminators
+  before calling `Platform::lines()` made the old and new lines appear
+  identical. Pass the original bytes through so callbacks can distinguish
+  CRLF-to-LF edits and changes to the final newline.
+  
+  Use the terminator-aware hunk renderer for the file diff command so it
+  emits Git's marker for unterminated lines. Document how terminator-only
+  edits contribute to blob line counts and tree statistics, and check the
+  callback bytes and counts against the fixture blobs and Git's `--numstat`.
+- <csr-id-b109cf6932d23d026591308603de86fa5fbb85ec/> expose process interrupts through the predicate
+  <!-- agent -->
+  Keep the signal flag inside `gix::interrupt` and pass
+  `is_triggered` to operations that should respond to process-wide
+  signals. The two CLI entry points can use the default signal
+  handler without allocating a second flag.
+  
+  Make the notification and filesystem monitor loops accept a
+  predicate. Their background workers continue to own their shutdown
+  state and supply the appropriate predicate at the worker boundary.
+- <csr-id-0c3330b7c78995db29e86cddad3a04be849b737e/> accept cancellation predicates in fetch and checkout
+  <!-- agent -->
+  Keep the same cancellation check through clone, fetch, checkout,
+  worktree creation, and archiving. Callers can borrow or capture the
+  state they need and the protocol and worktree plumbing can pass the
+  predicate through to existing worker checks.
+  
+  Adapt the commands and fixtures to the new API, including Tix's
+  fetch and worktree operations.
+- <csr-id-faefc2ee65c4336b9d8716ae6a91cfd838d38851/> isolate status shutdown and accept cancellation predicates
+  While some complexity is added, it makes what's going on more readable after all while
+  admitting that the intermixed serial version doesn't help.
+  Also the tests are very much rubber-stamped, also because it's read-only and finally
+  adds coverage to something that was barely tested before.
+  
+  <!-- agent -->
+  Dropping a status iterator could also interrupt other operations using
+  the same caller flag. Give each parallel iterator private shutdown
+  state. Publish worker results after the last item and before progress
+  cleanup so the scan can finish while cleanup is blocked.
+  
+  Replace `Platform::should_interrupt_shared()` and
+  `Platform::should_interrupt_owned()` with `Platform::should_interrupt()`,
+  remove `OwnedOrStaticAtomicBool`, and take a predicate in
+  `Repository::index_worktree_status()`. A cancelled parallel scan
+  reports one error from `next()` and preserves items already yielded.
+  A serial scan reports cancellation from `into_iter()` and retains
+  any concurrent scan failure as a cause.
+  
+  Cover early drop, intermediate results, blocked cleanup, and scan
+  failures. Run the serial status regressions with the `sha1,status`
+  QA case.
+- <csr-id-7da35992a1d0145eb78d36f639d45f5450d11ca5/> accept a cancellation predicate in `dirwalk_iter()`
+  <!-- agent -->
+  Let callers supply a predicate that requests cancellation. A parallel
+  worker owns it and a serial walk can borrow it.
+  
+  Give each directory-walk worker a private shutdown request so the
+  caller keeps control of its cancellation state when the iterator is
+  dropped. Stop emitting entries once the receiver disconnects.
+  
+  Test caller cancellation in serial and parallel builds and reuse of
+  the caller's state after dropping a parallel iterator.
+- <csr-id-ae5006cad58a1baddd82a725447a1c7ecbdd4315/> select the commit-graph in `revision_graph()`
+  <!-- agent -->
+  Make the common revision-graph constructor select and own a compatible
+  commit-graph when one is available. Give callers who want to borrow a
+  specific commit-graph or use only the object database an explicit
+  constructor.
+  
+  Name the on-disk commit-graph directly in walk, describe, and blame code.
+
+### New Features (BREAKING)
+
+- <csr-id-cf57cf13537cd53171ab6e1e2f27f8e7feb90fe3/> honor `core.fsync` across repository writes
+  Pass `core.fsync` and friends to all supporting consumers.
+  
+  <!-- agent -->
+  Only configuration transactions used the parsed fsync settings. Pass
+  the trusted policy to loose object, reference, worktree index, pack,
+  pack index and multi-pack index writers. Apply the policy to config
+  written by init, clone, linked worktree setup and the config formatter.
+  Clone appends through a writable file transaction for Windows and uses
+  the resolved sharing policy. Copied worktree config follows the new
+  worktree's policy.
+  
+  Select the index sync method at write time so cached indexes survive
+  in-memory policy changes. New object handles retain the active method when
+  the repository becomes thread-safe or its paths are made absolute.
+  
+  Resolve CLI write destinations and apply their repository policy,
+  including configured index paths and symlinked pack directories.
+  Identify the active index before validating sync settings. Resolve
+  parent directories without following a final link that the lock-file
+  rename will replace. Explicit pack sources keep path-based discovery.
+  Explicit config formatting uses standalone configuration so it can
+  repair an invalid repository config.
+  
+  The thread-safe repository retains the active loose-object method via
+  its object-store defaults. CLI helpers accept the resolved methods or
+  an opened repository. Strict open validates the method for nonempty
+  selections.
+- <csr-id-76a430e305888d96967aed8afaeb907415994058/> support `core.useNanosec` for worktree stat checks
+  <!-- agent -->
+  Git 2.98 lets repositories on filesystems with stable subsecond
+  timestamps opt into more precise stat checks (3a21fe8cf9c). Sharing
+  that setting lets Git and Gitoxide use the same repository
+  configuration and avoid extra content reads for files staged in the
+  same second as an index write.
+  
+  Resolve `core.useNanosec` into the stat options used by status and
+  its monitor. The existing index data already stores nanoseconds.
+  `gitoxide.core.useNsec` remains available as a fallback.
+  
+  Keep the racy window at whole-second precision for `core.checkStat=minimal`.
+  Git 2.98 uses the configured precision for that check. The longer window
+  preserves detection of same-second edits when stat matching ignores
+  subsecond differences, including for callers passing stat options directly.
+  
+  The status regression failed before the new key was recognized. Add
+  coverage for both timestamps, configuration precedence, and the racy
+  boundary with a Windows-representable test timestamp. The `gix`,
+  `gix-index`, and `gix-status` suites pass with SHA-1 and SHA-256 fixtures,
+  including status monitoring. The focused serial tests and Clippy pass.
+- <csr-id-43461e821383fdb134d319bd0faadb126457f032/> identify application dependencies in monitor outcomes
+  <!-- agent -->
+  Applications such as GitButler need to refresh their own caches without
+  inventing Git changes. Previously an empty change set was silent, and a merged
+  change set could not identify the dependency that triggered it.
+  
+  Require caller-assigned IDs and publish them once per metadata batch, even when
+  Git monitoring is disabled. Include every subscribed ID when rebuilding coverage
+  and both selections when replacing subscriptions so pending updates survive
+  removal.
+- <csr-id-3983c5dd60116ec4869d42bdfb09155af34d9819/> batch worktree edits after an immediate first notification
+  <!-- agent -->
+  GitButler observed 60 reloads during 100 rapid writes. Its GPUI client
+  reduced that to 12 by reloading immediately, then grouping edits into
+  60 ms windows. Let the repository monitor apply the same policy before
+  waking consumers.
+  
+  Publish the first edit per checkout immediately. Merge subsequent edits
+  until a fixed deadline that both blocking and async callers observe.
+  Index and rule events bypass the window without flushing unrelated
+  edits or moving their deadline. Keep both ends of a native rename
+  together.
+  
+  Discard stale paths on coverage loss or checkout replacement. A full
+  invalidation can consume a pending batch unless a live status handle
+  or retained submodule discovery still needs it.
+  
+  Exhaustive `gix::notify::Options` literals must now specify
+  `worktree_batch_interval`. The default of `Duration::ZERO` preserves
+  immediate delivery.
+- <csr-id-9cc55e9df29b0c2f0c20eac2288a9b2b0ce0483f/> add monitored status snapshots
+  The status monitor is derived from an existing repository monitor and allows
+  to efficiently monitor for changes to files and directories, and run them
+  through the status engine. This is complicated by some files being special,
+  like ignore and attribute files, so they affect the status.
+  
+  Generally, the API is made to be dynamic and minimal, so that repostory handles
+  are only needed when they are actually needed, with everything else being
+  cached.
+  
+  <!-- agent -->
+  Tix and GitButler need cheap repeated status queries with a complete cached
+  snapshot and the changes produced by each refresh. Add opt-in
+  `status-monitor` support that keeps detached state between calls.
+  Synchronous `Platform::into_vec()` joins producer threads before returning.
+  Forward `Options::thread_limit` to tracked-worktree collection so consumers
+  can limit system CPU use, while defaulting to all available workers.
+  
+  Keep an exact prefix-compressed projection of relevant worktree index
+  entries. The 10,000-path regression allocates 48.5% less for this
+  projection than for the decoded index. Compare it with the index used
+  for collection to scope worktree refreshes, skip staged work for
+  stat-only changes, and rebind cached positions and conflict metadata.
+  Scope ignore and attribute changes to affected subtrees, and widen
+  worktree coverage when rewrites, native Unicode aliases, or uncertainty
+  require it.
+  
+  Return exact status-item additions, deletions, and modifications with
+  refreshed path coverage, including edits whose status classification
+  stays the same. Require metadata notifications and preserve successful
+  snapshots and pending invalidations across failures. Pin staged
+  collection to the captured HEAD tree, including in bare repositories.
+  Reuse a detached HEAD tree index when its tree ID and path-protection
+  settings match. Full, configuration, layout, and target invalidations
+  release it. A failed refresh keeps the last published snapshot.
+  
+  Let callers start with one `RepositoryMonitor` for the project, request a
+  `WorktreeStatusHandle` for each checkout and namespace, and retain only
+  the dirty worktrees. The monitor delivers bounded invalidations from its
+  shared watches to live handles. Dropping a handle releases its cache and
+  returns its discovered submodule watches to the project. An empty commit
+  in a submodule still invalidates the enclosing gitlink in its checkout.
+  A new handle can take over the existing watches.
+  
+  Open a reported worktree by its private Git directory using the project's
+  opening policy and namespace. Validate checkout and index identity for
+  each refresh. Expose staged rename policy, live submodule-policy updates,
+  combined coverage and worker-owned asynchronous readiness and teardown.
+  Native events from the root and its submodules wake Tokio waiters even
+  while status collection is deferred.
+  
+  Monitor initialized configured submodules recursively and discover
+  initialization from topology events. Aggregate child recovery through
+  quiet retry periods, keep child subscriptions scoped to their own
+  repositories, and preserve the superproject namespace when reopening
+  in serial builds.
+  
+  Retain the underlying worktree rename and copy candidates across partial
+  refreshes and recompute matches over that set. Share immutable snapshots
+  across workers with the checkout and HEAD captured during collection.
+  
+  Offer `ExcludeIgnoredFiles` for filtering ignored untracked file events,
+  and let callers query the cached exclude rules for a checkout. Preserve
+  tracked invalidations, including paths whose ownership changes with the
+  index. Debounce recoverable delivery loss while retaining unrelated
+  metadata notifications.
+  
+  Allow monitors, linked checkouts, and submodules to share a watch pool
+  with other filesystem observers. Use per-file vnode watches for external
+  ignore dependencies on macOS, including pooled monitors. Retire removed
+  nested watches without dropping usable FSEvents coverage. Report loss,
+  restoration, and relocation of the primary Git directory and close
+  status subscriptions tied to the old layout.
+  
+  Exhaustive `gix::notify::Options` and `Outcome` literals and patterns
+  must account for `watch_pool` and `primary`, respectively. Exhaustive
+  `WorktreeCoverage` matches must handle `ExcludeIgnoredFiles`. Import
+  status iterator types through their re-exports in `gix::status`.
+  
+  Cover staged deletion in a bare repository, worker limits, and reuse
+  and release of the HEAD tree index. Keep the namespaced-worktrees
+  fixture executable and write fixture indexes with the repository's
+  shared permissions, as required after PR #3028.
+- <csr-id-facf759597ffe02ef88c2b0b952148663e9520c3/> update monitor subscriptions and report coverage status
+  I added some documentation improvements and cleaned up the CoverageStatus
+  API which is now just the enum.
+  All tests are rubber-stamped.
+  
+  <!-- agent -->
+  GitButler needs to keep repository metadata and linked-worktree membership
+  under observation while only selected views need live checkout coverage.
+  Changing those selections must preserve pending notifications and avoid
+  replacing the whole monitor.
+  
+  Add atomic `update_subscriptions()` for worktree membership and application
+  dependencies. Add independent `checkout_filter` selection and
+  `update_checkout_filter()` so disabling checkout coverage retains private
+  metadata and membership watches. Newly covered checkouts publish full
+  baselines without synthetic membership changes. Resolve selections against
+  the original working directory and retain them through registration failures.
+  
+  Add `service_async_with()` to process outcomes on the same blocking worker as
+  notification service, preserving worker-owned teardown for cancelled or
+  abandoned replies.
+  
+  Expose `CoverageStatus` through `RepositoryMonitor::coverage_status()` and
+  `Outcome::coverage` so callers can read the live state or the state at the
+  end of a service pass without reconstructing it from errors and booleans.
+  The enum distinguishes inactivity, installation or verification in progress,
+  healthy coverage, and recovery with a retry deadline across linked checkouts.
+  A quiet service pass or successful retry alone does not certify coverage;
+  use `CoverageStatus::Healthy` to confirm verification. The monitor also
+  exposes `is_healthy()` and `recovery_pending()` as boolean queries.
+  
+  Resolve watch paths to native case and Unicode spelling while preserving
+  missing suffixes. Map nested `.git` topology events to their containing
+  repository and retain affected subtrees for attribute-rule invalidations.
+  Exercise subscription failures, reactivation, and worker processing.
+  
+  Exhaustive `gix::notify::Options` literals must account for `checkout_filter`,
+  and exhaustive `Outcome` literals and patterns must account for `coverage`.
+  With `all_worktrees`, metadata-only coverage now includes linked checkouts.
+  Adapt the CLI and keep the Tix coverage test behavior explicit while using
+  defaults for the remaining options.
+- <csr-id-90193960428d6cf5d29b3e9cc36fdf389929e7ce/> rank HTTP URL matches and preserve credential URL spelling
+  <!-- agent -->
+  Without URL matching, endpoint-specific HTTP settings are ignored in
+  favor of unscoped configuration. Compare specificity per key like Git,
+  while preserving the order of accepted header entries and the
+  precedence of remote and environment overrides.
+  
+  Credential sections are intentionally not ranked: every matching
+  section contributes in config order. Take `&BStr` in
+  `credential_helpers()` and `configured_credentials()` so literal
+  partial matches can see host case and explicit ports that transport
+  parsing can discard. Pass original URL bytes instead of a parsed
+  `gix_url::Url`.
+  
+  Verify ranking and literal credential matches against Git and test
+  HTTP transport configuration with `curl` and `reqwest`.
+- <csr-id-d7e5a6bcab729b19cb43f8da86c542e8cc37f064/> make blob diff line terminators configurable
+  <!-- agent -->
+  Git-compatible diffs retain LF and CRLF, but callers that compare
+  only line contents need to ignore terminator-only edits. Add
+  `Platform::strip_line_terminators(true)` to select the existing
+  terminator-stripping tokenizer for both callbacks and counts without
+  changing the default or storing the setting in the shared cache.
+- <csr-id-6f25c9cb3572e146d043a5574cc65bdc2162fd0c/> let revision graphs own their commit-graph cache
+  <!-- agent -->
+  Creating a revision graph for the repository's visible history used to
+  require a separate variable for the commit-graph cache. Owning the cache
+  lets callers return or store the revision graph as one value.
+  
+  Use `Repository::revision_graph_with_cache()` to select a compatible
+  cache and attach it when available. Recover an owned cache with
+  `Graph::into_cache()` to lend it to another graph or move it with
+  `Graph::with_owned_cache()`. Replacing the cache clears stored commit
+  data because it may reflect different parents or generations.
+- <csr-id-4eec31cbc1fd1c22c9bf39d621d011e8d3fcf4b0/> query commit containment with reusable revision graphs
+  <!-- agent -->
+  GitButler's worktree updates and merge edits need to check whether selected
+  checkout tips contain a fixed commit. Ref namespace filters need the same
+  query while retaining each matching ref's name.
+  
+  Use `Repository::contains_target()` to bind a target to a revision graph.
+  `TargetQuery::is_reachable_from()` shares answers across tips, so callers
+  can collect matches or stop at the first one. Compare matching ref names
+  with `git for-each-ref --contains` on full, uncached, shallow, and replaced
+  histories.
+  
+  Handle shallow roots when building the repository's revision graph, so
+  containment, merge-base, and ancestry queries can reuse the same view of
+  history. Automatic cache selection skips graphs when shallow boundaries or
+  object replacements can change that view.
+- <csr-id-be4093134cf1e4ade9ed1e029fe019c91b50a7be/> add a reusable cache for revision walks with hidden tips
+  It took some adjustments to turn this into a simple `with_cache(&mut cache)`
+  API which allows to reuse a cache between runs, even though for now it
+  will only accelerate a specific case related to simple walks with hidden tips.
+  
+  <!-- agent -->
+  GitButler's oplog walks each stack head and additional ref against a
+  common base. Overlapping walks repeatedly load the same commits to find
+  where visible and hidden history meet, then look up parents again to
+  enumerate the visible commits.
+  
+  Create one cache per batch with `Repository::rev_walk_cache()` and pass
+  it to each breadth-first walk with `Platform::with_cache()`. The cache
+  belongs to one repository handle and pins its optional commit-graph.
+  Each walk reuses commit metadata during painting and visible traversal
+  while computing its own frontier, date cutoff, and predicate decisions.
+  Shallow history, replacements, boundaries, and other sort orders use the
+  regular walk. An explicitly supplied graph starts with fresh metadata.
+  
+  Run the read-only benchmark from the workspace root against a local clone:
+  
+  ```sh
+  cargo run --release --no-default-features --features small \
+    --example rev-walk-bench -- -C /path/to/gitlab \
+    --tip HEAD --hide 'HEAD~100' --tips-per-start 64
+  ```
+  
+  The example walks 64 first-parent tips separately against the same
+  exclusion and checks their ordered IDs before timing. On a GitLab
+  checkout at `bedfe4ffce8c`, median times over 11 batches with a warm
+  100 MiB object cache and a fresh walk cache per batch were:
+  
+  | Shared paint loop | Stock walk | Cached walk |
+  | --- | ---: | ---: |
+  | Before the queue shortcut | 137.68 ms | 69.25 ms |
+  | With the queue shortcut | 102.15 ms | 19.75 ms |
+  
+  The cache and shortcut made this batch 5.17× faster.
+  Both modes matched `git rev-list` for every tip with the commit-graph
+  enabled and disabled, yielding 9,139 commits across the 64 walks.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-0d8032b45ef2276470b17f618d532fb1ceb36a60/> match clone and `.` URL rewrites against original bytes
+  <!-- agent -->
+  A clone used to parse its source before the remote could retain it, so a
+  case-sensitive `insteadOf` rule could miss a mixed-case HTTP hostname.
+  Saving that serialization in `remote.<name>.url` also lost the spelling
+  needed for later lookups.
+  
+  Have `PrepareFetch::new()`, `prepare_clone()`, and `prepare_clone_bare()`
+  accept the original bytes and preserve them through CLI and library
+  setup. Make bare local paths absolute before matching and saving, as
+  Git does, independently of the resolved path used by the transport.
+  
+  Git also matches the literal `.` when a branch or a configured remote
+  falls back to that name. Use that spelling for rewrites while retaining
+  the opened repository as the destination when no rule applies.
+- <csr-id-d953ee466486c991c53f1b4f533043314a609bae/> match remote URL rewrites against original bytes
+  <!-- agent -->
+  Serializing a parsed URL before prefix matching can change the bytes
+  that `insteadOf` and `pushInsteadOf` are meant to see. For example,
+  `ext://` gains an `ext::` prefix and mixed-case HTTP hosts are folded,
+  so rules that match in Git can be skipped in Gitoxide.
+  
+  Retain the original spelling for matching and saving. Take byte-oriented
+  input in the existing remote constructors and setters; callers with
+  filesystem paths can use `gix::path::into_bstr()`.
+  
+  Apply the longest prefix once, with equal-length ties resolved by the
+  first registered replacement base. Without an explicit `pushUrl`, use
+  only the URLs generated by `pushInsteadOf` if any are usable, otherwise
+  fall back to the effective fetch URLs.
+  
+  Compare configured and anonymous remotes against `git remote get-url`
+  and cover deferred rewrites and saving without losing URL spelling.
+- <csr-id-1696dbe93b8ed7b73d4e6accfc6530b1f6a8972a/> preserve worktree lock whitespace and report read errors
+  <!-- agent -->
+  Git uses byte-oriented `strbuf_trim()` when reading a worktree lock reason.
+  Trim only Git whitespace so non-breaking spaces and form feeds survive.
+  
+  A missing lock is not the same as an unreadable lock. Preserve the I/O error
+  and its path, while still distinguishing a missing lock from an empty reason.
+  Worktree removal now propagates the error unless the lock is explicitly overridden.
+- <csr-id-54cf2414c71827b811fb24d53fdb8d7617ac8b58/> distinguish remote selectors from symbolic names
+  Rubber-stamped the tests, but took a long time to rework
+  `remote::Name`, also adding `remote::ConfiguredName`.
+  Overall, this API is far more capable, while supporting dot-remotes.
+  
+  <!-- agent -->
+  A branch's remote selector can name a configured remote even if it
+  looks like a URL or path. Check for a trusted `[remote "…"]` subsection
+  before interpreting the selector as a destination. Use the exact
+  subsection bytes for lookup, refspec and proxy settings, and saving, so
+  URL-shaped and non-UTF-8 names round-trip without changing identity.
+  
+  Resolve `remote = .` to the opened repository's Git directory, not the
+  process working directory. For linked worktrees this preserves the
+  opened worktree's `HEAD` while sharing refs and objects. A `[remote "."]`
+  subsection can supply refspecs or override the destination with an
+  explicit URL. `Repository::remote_at(".")` still takes a relative path.
+  Keep URLs inferred from subsection names implicit on save unless the
+  remote is renamed and the destination needs to be preserved explicitly.
+  
+  Validate newly assigned symbolic names under `refs/remotes/` and retain
+  their original bytes when writing config, clone refspecs, and
+  `refs/remotes/<name>/HEAD`. Keep raw selectors available to callers
+  such as `gix-tix`, so direct destinations are not lost to a default.
+
+### Reverted (BREAKING)
+
+- <csr-id-167aef057e14c1b139e96a13b102c2b8a38cf2df/> drop per-allocation limits
+  Straight-forward removing of complex machinery that could never be fit for purpose.
+  In `zig` this could work as the allocator is explicit everywhere, but not here.
+  
+  <!-- agent -->
+  Byron needs services to process untrusted Git data without risking the
+  server process. Per-allocation limits constrain individual buffers but
+  cannot bound the memory retained across operations, caches, and workers.
+  A rejecting allocator also makes existing infallible collection operations
+  abort when a quota is exhausted. Use a separate process with OS resource
+  limits for that containment guarantee instead.
+  
+  Remove `alloc_limit_bytes` from pack, index, object-database, commit-graph,
+  and porcelain APIs, along with `gitoxide.objects.allocLimit`,
+  `gitoxide.objects.allocLimitIfReducedTrust`, and `GIT_ALLOC_LIMIT`. Remove
+  the reduced-trust fallback and the separate metadata-limit multiplier.
+  Retain fallible reservations, checked sizes, and structural validation;
+  keep allocation failures classified as resource exhaustion. The generic
+  `gix-error` allocation-limit classification remains available to callers.
+  
+  Reject pack object counts that cannot fit into the data, bound speculative
+  delta-tree capacity by the pack size, and reject impossible index-tree
+  child counts before reserving. Update callers, fixtures, fuzz targets, and
+  regression coverage. Document process isolation, worker concurrency, and
+  execution-time limits in `SECURITY.md`.
+  
+  Related discussion: https://github.com/GitoxideLabs/gitoxide/issues/3244
+  
+  Follow-up CIFuzz validation:
+  - Keep a 64 MiB decoding budget in the pack fuzz target so malformed
+    entry headers cannot make the fuzzer request multi-gigabyte buffers.
+    Rejecting the allocation is insufficient because libFuzzer reports
+    sanitizer allocation failures before `try_reserve()` can return an error.
+  - Replayed the CIFuzz out-of-memory artifact and ran the target under ASan
+    for 30 seconds without failure. The pack fuzz regression tests pass.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 203 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 117 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 3 unique issues were worked on: [#3243](https://github.com/GitoxideLabs/gitoxide/issues/3243), [#3385](https://github.com/GitoxideLabs/gitoxide/issues/3385), [#3386](https://github.com/GitoxideLabs/gitoxide/issues/3386)
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **[#3243](https://github.com/GitoxideLabs/gitoxide/issues/3243)**
+  - Isolate status shutdown and accept cancellation predicates ([`faefc2e`](https://github.com/GitoxideLabs/gitoxide/commit/faefc2ee65c4336b9d8716ae6a91cfd838d38851))
+  - Accept a cancellation predicate in `dirwalk_iter()` ([`7da3599`](https://github.com/GitoxideLabs/gitoxide/commit/7da35992a1d0145eb78d36f639d45f5450d11ca5))
+- **[#3385](https://github.com/GitoxideLabs/gitoxide/issues/3385)**
+  - Honor a bare `core.autocrlf` key ([`6595694`](https://github.com/GitoxideLabs/gitoxide/commit/65956946ee8a1d30aacc1cb975292ed21b2bed70))
+- **[#3386](https://github.com/GitoxideLabs/gitoxide/issues/3386)**
+  - Honor explicit untracked file modes in status ([`e5f3bb8`](https://github.com/GitoxideLabs/gitoxide/commit/e5f3bb8d27a5ec211600c0db6045874857ef8ed6))
+- **Uncategorized**
+  - Focus `DEVELOPMENT.md` on engineering principles ([`351e5f6`](https://github.com/GitoxideLabs/gitoxide/commit/351e5f6009018fd4c1b86725645f7156ff47c6c0))
+  - Merge pull request #3469 from krlvi/windows-notify-neighbours ([`c9f18db`](https://github.com/GitoxideLabs/gitoxide/commit/c9f18dbd4e92c8c867b7eeb2cd2889b12caba4ad))
+  - Reject blocked ancestors of additional watch paths ([`3d47135`](https://github.com/GitoxideLabs/gitoxide/commit/3d47135ca84aac577361b54830d11a93a40aa025))
+  - Reconcile worktree directories according to event scope ([`7e17b56`](https://github.com/GitoxideLabs/gitoxide/commit/7e17b5657b05422fc006e737b087410f41a74b2d))
+  - Avoid refreshing Git metadata for covered directory timestamps ([`d17058a`](https://github.com/GitoxideLabs/gitoxide/commit/d17058ade6b995d0896cc0d4c0f475b5e5a3933e))
+  - Honor event scope for additional monitor paths ([`55b5fe8`](https://github.com/GitoxideLabs/gitoxide/commit/55b5fe89cb9e53ce39e7c840ad808d4ba2abd1eb))
+  - Don't report `additional_paths` on Windows if only their neighbours changed ([`6dadeef`](https://github.com/GitoxideLabs/gitoxide/commit/6dadeefd810cb88eb6131ebfb4c3c2e5c96b7428))
+  - Merge pull request #3466 from GitoxideLabs/ahead-behind-perf ([`2332f04`](https://github.com/GitoxideLabs/gitoxide/commit/2332f04b9d2f419e7dee9e69fe253871d558f555))
+  - Allow exact exclusions on revision walks ([`c0c5b45`](https://github.com/GitoxideLabs/gitoxide/commit/c0c5b4506e0ef1f6b9b7df69c9b8b94a6c5f2b95))
+  - Require accuracy options on ahead/behind methods ([`b5df559`](https://github.com/GitoxideLabs/gitoxide/commit/b5df5594fc0572e8928628809b93cfe6c4ba62e6))
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Honor `safe.directory=.` at the repository root ([`0775d19`](https://github.com/GitoxideLabs/gitoxide/commit/0775d19dd0fd6c116756ca71fc59a5685766a1e5))
+  - Resolve `safe.directory` paths strictly before granting trust ([`512d9df`](https://github.com/GitoxideLabs/gitoxide/commit/512d9df40b459facdab61023e084b3939d707909))
+  - Anchor repository paths when opening ([`61fc6fa`](https://github.com/GitoxideLabs/gitoxide/commit/61fc6fa51fe6c211f4d156b0044ccb02ce230766))
+  - Match `gitdir` includes against each worktree’s Git directory ([`2addb4c`](https://github.com/GitoxideLabs/gitoxide/commit/2addb4c6ff63cd47fc7e507fb0c37524f73f6904))
+  - Merge pull request #3392 from GitoxideLabs/implicit-core-autocrlf ([`47d1db0`](https://github.com/GitoxideLabs/gitoxide/commit/47d1db0d9049a8ad67f9976c426ddf682bfbcb8f))
+  - Reject bare `core.checkRoundtripEncoding` in strict mode ([`0164026`](https://github.com/GitoxideLabs/gitoxide/commit/01640268841f1180a1390d43c5ec535d2540bb89))
+  - Match Git's `core.eol` parsing for checkout ([`47514f8`](https://github.com/GitoxideLabs/gitoxide/commit/47514f8942d307bcf70200ac397b77f0adcd4ae4))
+  - Parse bare `core.safecrlf` and mixed-case `warn` ([`48da9e3`](https://github.com/GitoxideLabs/gitoxide/commit/48da9e37371d9672f09de37488ac28002a449277))
+  - Preserve indexed CRLF when preparing worktree contents for blame ([`f643747`](https://github.com/GitoxideLabs/gitoxide/commit/f64374768ae597e698d679a6cdc84dda82ef76e3))
+  - Merge pull request #3459 from jimblandy/doc-fix-prelude ([`c51c6d2`](https://github.com/GitoxideLabs/gitoxide/commit/c51c6d2cb7af0bbda28567f027e18a340f1b468a))
+  - Update stray references to `git_repository` in top-level docs. ([`c83f191`](https://github.com/GitoxideLabs/gitoxide/commit/c83f191dc7ac64e2481e5505b3cd98c77b13ac9e))
+  - Merge pull request #3449 from GitoxideLabs/fix-curl-redirect ([`2df43bb`](https://github.com/GitoxideLabs/gitoxide/commit/2df43bb25904906a7a691a028e069637e41b1e26))
+  - Merge pull request #3447 from GitoxideLabs/ssh-revoke ([`58c655e`](https://github.com/GitoxideLabs/gitoxide/commit/58c655e0318d6196a2cda7349a004abf53283603))
+  - Pass dangling SSH revocation-file symlinks to the verifier ([`44372d2`](https://github.com/GitoxideLabs/gitoxide/commit/44372d204c746bc725e0146ea85d5a4cc3e33d80))
+  - Return `TrustedPath` from `Snapshot::trusted_path()` ([`22f0fa3`](https://github.com/GitoxideLabs/gitoxide/commit/22f0fa3b2823cb69b91b5e3d3bab076e5a319bfd))
+  - Honor repository-relative SSH revocation files ([`d9fdf52`](https://github.com/GitoxideLabs/gitoxide/commit/d9fdf52b5c72b49966c15f634dd52b72d03b73b0))
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Keep Unicode status refreshes scoped by reporting both path spellings ([`d27548f`](https://github.com/GitoxideLabs/gitoxide/commit/d27548ff400b56c9c8853874d8e4eb28bad52512))
+  - Refresh status when unreadable attributes fall back to the index ([`d1d973b`](https://github.com/GitoxideLabs/gitoxide/commit/d1d973ba78ba989f82a7ad8c74b865631f72a499))
+  - Refactor ([`593448f`](https://github.com/GitoxideLabs/gitoxide/commit/593448f828b03cbf82826079b399683cefa23b6c))
+  - Watch external Git configuration in repository monitors ([`79e7b44`](https://github.com/GitoxideLabs/gitoxide/commit/79e7b4498822fbf78b2b19f0791eac490869a9df))
+  - Apply protected bare-repository policy before bootstrap ([`aa3ca7d`](https://github.com/GitoxideLabs/gitoxide/commit/aa3ca7d7b8fe2e9e5db4485a23f5d50f20f5539e))
+  - Match bare discovery exemptions on the resolved path ([`3ff623e`](https://github.com/GitoxideLabs/gitoxide/commit/3ff623e5cd1fba230408663ee0228dcccfa5b4df))
+  - Resolve relative config sources from the captured directory ([`88dd307`](https://github.com/GitoxideLabs/gitoxide/commit/88dd307e7ce9099c11226ce1a8c62b29291a6e09))
+  - Resolve CLI includes between the surrounding assignments ([`17b8a26`](https://github.com/GitoxideLabs/gitoxide/commit/17b8a26a7d2b2b721372e54090968306c595819f))
+  - Match `hasconfig` URLs across file and environment sources ([`f5b53be`](https://github.com/GitoxideLabs/gitoxide/commit/f5b53be0dfc5dbdc723b5c9a8201025bbf058d3b))
+  - Resolve repository safety settings without repository context ([`3bdbc27`](https://github.com/GitoxideLabs/gitoxide/commit/3bdbc27009874ae94f5311f841ffecbdfad110db))
+  - Restrict `safe.directory` wildcards to descendants ([`47f202a`](https://github.com/GitoxideLabs/gitoxide/commit/47f202a5f35104c70dc42d34d54d73e527d2aa82))
+  - Honor command-scope `safe.directory` ([`7fc7bcd`](https://github.com/GitoxideLabs/gitoxide/commit/7fc7bcda3cef7392f52c41aa3c85596140bb40cb))
+  - Check ownership of the anchored worktree ([`1ec595d`](https://github.com/GitoxideLabs/gitoxide/commit/1ec595dfa0107731dafb8ad3d64a1afcb514131a))
+  - Respect worktree permissions for opens selected by `GIT_DIR` ([`49cde6c`](https://github.com/GitoxideLabs/gitoxide/commit/49cde6c6fd6d1fffb889da7ec778d9399a9a00a1))
+  - Apply `safe.bareRepository` during discovery ([`a9decb1`](https://github.com/GitoxideLabs/gitoxide/commit/a9decb19809ff72d75e7282e050d16e2d2266e76))
+  - Expose `safe.bareRepository` in the configuration tree ([`f6fa6f9`](https://github.com/GitoxideLabs/gitoxide/commit/f6fa6f9bca62aa62adee073eddd571e423619996))
+  - Determine trust separately for each related worktree ([`959e06a`](https://github.com/GitoxideLabs/gitoxide/commit/959e06a7f84d07c46a926e87d8e35c3c0de4bca9))
+  - Open discovered paths relative to the configured working directory ([`47cc818`](https://github.com/GitoxideLabs/gitoxide/commit/47cc818727142468ed4492dbff9a670d6a36a788))
+  - Ignore nonmatching environment ceilings by default ([`49b5f1f`](https://github.com/GitoxideLabs/gitoxide/commit/49b5f1f01cc03cc680cf6ed9561f04f2fb70871d))
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Honor `core.fsync` across repository writes ([`cf57cf1`](https://github.com/GitoxideLabs/gitoxide/commit/cf57cf13537cd53171ab6e1e2f27f8e7feb90fe3))
+  - Retain object-store defaults in `into_sync()` ([`5ad979a`](https://github.com/GitoxideLabs/gitoxide/commit/5ad979a9e876df04769f0a2e0c245749a4dca302))
+  - Merge pull request #3436 from krlvi/fix-config-flush ([`08d70db`](https://github.com/GitoxideLabs/gitoxide/commit/08d70db7730e3424fed44ea52744a446133bd4d5))
+  - Honor fsync settings for config transactions ([`e4539f6`](https://github.com/GitoxideLabs/gitoxide/commit/e4539f65437041ed6606a2aa4c2cb3c2351045e0))
+  - Parse `core.fsync` components ([`85f7d30`](https://github.com/GitoxideLabs/gitoxide/commit/85f7d30494f5b0b74f47bc87ed5a9e9fe813275b))
+  - Check lockfile close before publishing updates ([`b97a238`](https://github.com/GitoxideLabs/gitoxide/commit/b97a2382748c6415d33fba40ff1f7309829c518d))
+  - Flush a configuration file to disk before it replaces the original ([`71be1f6`](https://github.com/GitoxideLabs/gitoxide/commit/71be1f61b8833a756dc4905c7f931e4818417f30))
+  - Merge pull request #3428 from GitoxideLabs/dedup-watches-trials ([`ff7613f`](https://github.com/GitoxideLabs/gitoxide/commit/ff7613fe7af85a2a311e29c888f626cb9114fdee))
+  - Merge pull request #3381 from GitoxideLabs/gix-index-improvements ([`97af4a7`](https://github.com/GitoxideLabs/gitoxide/commit/97af4a7160c52596588a880161b07ead194f67fb))
+  - Merge pull request #3422 from EliahKagan/claude/undoubled-module-docs ([`47eca4e`](https://github.com/GitoxideLabs/gitoxide/commit/47eca4ec75fb346c06549b38ba644ff312f7c5ea))
+  - Merge pull request #3419 from g4lb/perf-stats-one-cache ([`71b666d`](https://github.com/GitoxideLabs/gitoxide/commit/71b666d29e87b961e6ff394bd26db13fa2d7604a))
+  - Fix run-together opening lines of `notify` and `monitor` ([`647a2c8`](https://github.com/GitoxideLabs/gitoxide/commit/647a2c833736ad301c6814180c9762e1a3846278))
+  - Document how renames affect tree diff statistics ([`562e2b9`](https://github.com/GitoxideLabs/gitoxide/commit/562e2b9874fc8203b07db2fa34f6fd04d79aefb6))
+  - Merge pull request #3420 from GitoxideLabs/better-notifications ([`2630194`](https://github.com/GitoxideLabs/gitoxide/commit/263019498fb70a0624e2ea7d97f0d2e1160fa46f))
+  - Identify untyped worktree writes using existing file metadata ([`f5ea074`](https://github.com/GitoxideLabs/gitoxide/commit/f5ea074729c0f603b0540796e1a0dd81b1f719fa))
+  - Build the resource cache once in `Tree::changes().stats()` ([`1c4ccea`](https://github.com/GitoxideLabs/gitoxide/commit/1c4ccea322b012ecccbab08781033f4c22d318d2))
+  - Merge pull request #3396 from GitoxideLabs/core-usenanosec ([`4fc1def`](https://github.com/GitoxideLabs/gitoxide/commit/4fc1def132e495f504f7ee44c7a41e5483468a74))
+  - Support `core.useNanosec` for worktree stat checks ([`76a430e`](https://github.com/GitoxideLabs/gitoxide/commit/76a430e305888d96967aed8afaeb907415994058))
+  - Merge pull request #3410 from yuxino/fix-rustdoc-redundant-monitor-links ([`4ef6b6f`](https://github.com/GitoxideLabs/gitoxide/commit/4ef6b6f18fa2210e5474b60625531c6784b1557a))
+  - Name the right replacement for `Remote::push_url_without_url_rewrite()` ([`e51b6da`](https://github.com/GitoxideLabs/gitoxide/commit/e51b6da38e6310855dd096850f5039a9bfd95e5d))
+  - Fix Clippy warnings from Rust 1.101 ([`53fba1b`](https://github.com/GitoxideLabs/gitoxide/commit/53fba1b0584364155257042b97630be2542e0111))
+  - Keep `gix` monitor docs building on Rust 1.101 and the MSRV ([`5fad88a`](https://github.com/GitoxideLabs/gitoxide/commit/5fad88a6d972aa8e3ce155697e8c1f6df7817eb9))
+  - Merge pull request #3397 from GitoxideLabs/include-hostname ([`07b0625`](https://github.com/GitoxideLabs/gitoxide/commit/07b0625ea85f68d04a77283e3b2128b63ce7cc34))
+  - Merge pull request #3400 from GitoxideLabs/worktree-notification-batching ([`20e23e8`](https://github.com/GitoxideLabs/gitoxide/commit/20e23e8a7f85d604fd43f307c2907e7e6c2d1846))
+  - Share scripted fixtures across status monitor tests ([`7cf1c2c`](https://github.com/GitoxideLabs/gitoxide/commit/7cf1c2cd6dee37e5be28b0807e4f2692d63624c6))
+  - Stream the cached `HEAD` tree during staged status comparisons ([`00776f2`](https://github.com/GitoxideLabs/gitoxide/commit/00776f2eb480b5ed292a790b5faec281fe2c5333))
+  - Retain a compact HEAD tree between staged status comparisons ([`599da7e`](https://github.com/GitoxideLabs/gitoxide/commit/599da7e6af026b858a520b120c5dbae9901f047f))
+  - Share compact paths between checkout notifications and status ([`bd0fae8`](https://github.com/GitoxideLabs/gitoxide/commit/bd0fae8e9bb0e684f4a8e861dc164290b17e48d5))
+  - Add `status::monitor::Subscriptions` for on-demand worktree status ([`e31677a`](https://github.com/GitoxideLabs/gitoxide/commit/e31677a59c2706aa9e4e83a0c30af906cd842b49))
+  - Merge pull request #3405 from nab-iha3/protocol-file-allow-user ([`3f41593`](https://github.com/GitoxideLabs/gitoxide/commit/3f41593fd3e43e4860c9c4c35b6e9e58b5ff1392))
+  - Review ([`9a81756`](https://github.com/GitoxideLabs/gitoxide/commit/9a81756d091af98bcab63fe62acbaa9aff3599b4))
+  - Default `protocol.file.allow` to `user` like Git ([`08ff46b`](https://github.com/GitoxideLabs/gitoxide/commit/08ff46b8a6068f3185f3b5f214fa096e5fb0b556))
+  - List affected status paths with `Change::locations()` ([`3e94a61`](https://github.com/GitoxideLabs/gitoxide/commit/3e94a61f4c9ebf7f068b1eb4f31a93ea0aa5575c))
+  - Add `SnapshotId` to detect missed status refreshes ([`8212b95`](https://github.com/GitoxideLabs/gitoxide/commit/8212b95b062eba384b92d22571ba41f9727f8265))
+  - Narrow global rewrite coverage to worktree candidates ([`52a50a0`](https://github.com/GitoxideLabs/gitoxide/commit/52a50a014a052f869a555589a3cb6cdcd141fa25))
+  - Own repository monitors and application state together in `AsyncRepositoryMonitor` ([`97de81f`](https://github.com/GitoxideLabs/gitoxide/commit/97de81f640874c39dbfea89b1ae132d5ea1afa99))
+  - Identify application dependencies in monitor outcomes ([`43461e8`](https://github.com/GitoxideLabs/gitoxide/commit/43461e821383fdb134d319bd0faadb126457f032))
+  - Batch worktree edits after an immediate first notification ([`3983c5d`](https://github.com/GitoxideLabs/gitoxide/commit/3983c5dd60116ec4869d42bdfb09155af34d9819))
+  - Merge pull request #3389 from GitoxideLabs/status-config ([`ca495a3`](https://github.com/GitoxideLabs/gitoxide/commit/ca495a31e0f6bfbe76c3c31666058513c972d248))
+  - Merge pull request #3376 from GitoxideLabs/ein-organise-fix ([`5bfba9e`](https://github.com/GitoxideLabs/gitoxide/commit/5bfba9e7ba5f4436f4b269a409d5a7187c02884f))
+  - Add `Repository::relocate()` for main and linked checkouts and bare repositories ([`cc65fed`](https://github.com/GitoxideLabs/gitoxide/commit/cc65feda9606e8121db1722c6a600ae6091251df))
+  - Merge pull request #3375 from GitoxideLabs/tmp/zed-blame-status-streaming ([`cac542e`](https://github.com/GitoxideLabs/gitoxide/commit/cac542efa4845b47c3c72d5d725eec069eb840e8))
+  - Accept `Start` in `Repository::blame_file()` ([`74c1ec1`](https://github.com/GitoxideLabs/gitoxide/commit/74c1ec1f8e287b86fac7e51a6959ea9ac0de095d))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Preserve the selected Git directory and checkout on reopen ([`04a8e3f`](https://github.com/GitoxideLabs/gitoxide/commit/04a8e3f5a3c223d0a88179b4e16f50051b500a8e))
+  - Keep submodule watches on the checkout selected by its gitfile ([`de2a2c6`](https://github.com/GitoxideLabs/gitoxide/commit/de2a2c66f88a926d62e0d35fbf6c2748f2e47a01))
+  - Limit shallow watch verification to changed worktree branches ([`ed5e46a`](https://github.com/GitoxideLabs/gitoxide/commit/ed5e46ade1d09e9dc18e7bef6665e625cfae07d2))
+  - Run missing feature-gated tests in QA ([`aae0af8`](https://github.com/GitoxideLabs/gitoxide/commit/aae0af872873d9a4d0fad910b5ef734a16e67828))
+  - Add monitored status snapshots ([`9cc55e9`](https://github.com/GitoxideLabs/gitoxide/commit/9cc55e9df29b0c2f0c20eac2288a9b2b0ce0483f))
+  - Update monitor subscriptions and report coverage status ([`facf759`](https://github.com/GitoxideLabs/gitoxide/commit/facf759597ffe02ef88c2b0b952148663e9520c3))
+  - Isolate the monitor replacement test from native startup events ([`553751e`](https://github.com/GitoxideLabs/gitoxide/commit/553751ed8df84748d19cdaf4f9ac831b920a7ee8))
+  - Merge pull request #3373 from EliahKagan/copilot/run-ci/pqc-tls-docs ([`77da467`](https://github.com/GitoxideLabs/gitoxide/commit/77da46785ab4d727cadd5c4839bf77d88b5c767b))
+  - Align HTTP transport feature docs and fix curl-rustls typo ([`53a6037`](https://github.com/GitoxideLabs/gitoxide/commit/53a6037f1b9fa27c07a5099de56f4669e9deb6dc))
+  - Merge pull request #3372 from GitoxideLabs/fix-clone-url ([`fd9fe32`](https://github.com/GitoxideLabs/gitoxide/commit/fd9fe324f644ce33da1c319619432069efba6100))
+  - Infer clone destinations from the original URL path ([`2e622b7`](https://github.com/GitoxideLabs/gitoxide/commit/2e622b7d888c35c8da4ee006775bdff9c17a561f))
+  - Strip trailing /.git from URLs and reject .git worktree destinations ([`794a5ed`](https://github.com/GitoxideLabs/gitoxide/commit/794a5ed3397f66f39461e61c38df6cba31db1638))
+  - Merge pull request #3365 from GitoxideLabs/pathspec-improvements ([`3a268c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a268c29b2bf0e9abb56322522b383a3524dbfb1))
+  - Match gitlinks with literal directory pathspecs ([`a489c28`](https://github.com/GitoxideLabs/gitoxide/commit/a489c28c5c847b40535317b3a42f732332a79a81))
+  - Merge pull request #3362 from GitoxideLabs/sirocco-default ([`a9fe42d`](https://github.com/GitoxideLabs/gitoxide/commit/a9fe42d1a270bbe1cf42b2520e64b9ef659911af))
+  - Merge pull request #3361 from Rhys-Lindmark/fix-relative-pattern-file-base ([`f1e7a6a`](https://github.com/GitoxideLabs/gitoxide/commit/f1e7a6adad40cfa473530deb3c43b1c3970fe691))
+  - Review ([`84f3d55`](https://github.com/GitoxideLabs/gitoxide/commit/84f3d55337bc14422a2988b3719b558437e12fac))
+  - Resolve relative `core.excludesFile` and `core.attributesFile` against the worktree root ([`06e9798`](https://github.com/GitoxideLabs/gitoxide/commit/06e9798418b88777f958e9098105bc1a1f08d45f))
+  - Merge pull request #3343 from GitoxideLabs/status-filter-skip ([`f8a4df3`](https://github.com/GitoxideLabs/gitoxide/commit/f8a4df3e1860e883a6f154b22b762496de140a8d))
+  - Report unavailable clean filters in status ([`2024db3`](https://github.com/GitoxideLabs/gitoxide/commit/2024db3ecc2a2052ece8a9c55273700354d0395c))
+  - Merge pull request #3342 from Meloneat/fix-gix-url-non-http-leniency ([`3583cbb`](https://github.com/GitoxideLabs/gitoxide/commit/3583cbbbab999adb856e9fb2ec7b154c4bf29b6a))
+  - Validate normalized HTTP(S) credential URLs ([`d2bf5cd`](https://github.com/GitoxideLabs/gitoxide/commit/d2bf5cdcce30b06188a212577df781325b33f606))
+  - Merge pull request #3335 from GitoxideLabs/status-failure-resistance ([`6474ab7`](https://github.com/GitoxideLabs/gitoxide/commit/6474ab7f5a1479b6f70d1db17ed5f25a08102419))
+  - Merge pull request #3332 from GitoxideLabs/windows-junctions ([`eb52b2c`](https://github.com/GitoxideLabs/gitoxide/commit/eb52b2c9ee9a8ac1ecaa567e5ed3e2991b9d90ac))
+  - Merge pull request #3314 from GitoxideLabs/supersede-3287 ([`d66464e`](https://github.com/GitoxideLabs/gitoxide/commit/d66464e8fd8a7d53b361622e1e810b41b990fcd6))
+  - Document how discard handles aliased restore paths ([`a0cb568`](https://github.com/GitoxideLabs/gitoxide/commit/a0cb568981235cf6e5098772150ef4aeba50ad30))
+  - Honor local attribute edits during discard restores ([`8447ab8`](https://github.com/GitoxideLabs/gitoxide/commit/8447ab815361140d97bfcf99a5a69d4f48dbc224))
+  - Lock the target of a symlinked index during discard ([`469fa78`](https://github.com/GitoxideLabs/gitoxide/commit/469fa7873c7ab2aa85916287ee7c0a2d62f32e3a))
+  - Fix(gix-index)~: preserve resolve-undo records when writing the index ([`dda8958`](https://github.com/GitoxideLabs/gitoxide/commit/dda8958cb012445c61b723c5539995c138ca8106))
+  - Guard discard against collapsed sparse directories ([`bb2beab`](https://github.com/GitoxideLabs/gitoxide/commit/bb2beab5cb29edb21e7def248ef8bf579a0ac0be))
+  - Discard selected worktree changes ([`e5332c6`](https://github.com/GitoxideLabs/gitoxide/commit/e5332c6134eccc57aff940af8ce398a32323e7d9))
+  - Merge pull request #3328 from GitoxideLabs/sharednet-review/5da5bfb1-F-18 ([`a7f25d2`](https://github.com/GitoxideLabs/gitoxide/commit/a7f25d257108f597ea24242b22088a52eb9509d7))
+  - Resolve exact worktree paths and validate backlinks like Git ([`27294b8`](https://github.com/GitoxideLabs/gitoxide/commit/27294b8ac006e3352f4bf78c860b06ea6ae69ffb))
+  - Skip refs beside alternate object pools during fetch ([`a6c1720`](https://github.com/GitoxideLabs/gitoxide/commit/a6c17206b8bebb19c331e9ab831f9db6478bb9c9))
+  - Use the current Windows drive for rooted core.worktree paths ([`5b12a4c`](https://github.com/GitoxideLabs/gitoxide/commit/5b12a4cdece058ebc5694e1b660aafae6a319ca7))
+  - Use the resolved Windows working directory for repository prefixes ([`c7c40ea`](https://github.com/GitoxideLabs/gitoxide/commit/c7c40ea485c2f7636221da503b6dfd49fe9c0953))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Review ([`797bdfd`](https://github.com/GitoxideLabs/gitoxide/commit/797bdfdbc958423c4f5a9cb0725edee63320b067))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3311 from EliahKagan/claude/run-ci/gix-explain-schannel-key-deviations ([`1004b71`](https://github.com/GitoxideLabs/gitoxide/commit/1004b71096996fc3153efeeffe8bd98754a8dbf0))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Clarify how the curl transport handles `http.schannelCheckRevoke` ([`010658c`](https://github.com/GitoxideLabs/gitoxide/commit/010658cb008571aa25afc62cc13cd8a121707241))
+  - Expose worktree cleanup planning and execution ([`5cfbe09`](https://github.com/GitoxideLabs/gitoxide/commit/5cfbe09b3c1a93ec7aaac85438e07abe82de0521))
+  - Benchmark common pathspecs and worktree walks ([`eac1d91`](https://github.com/GitoxideLabs/gitoxide/commit/eac1d912dfde2577702d97d2240188d73ad2b340))
+  - Name what keeps an embedder's CA bundle in the `http.sslCAInfo` note ([`564eb62`](https://github.com/GitoxideLabs/gitoxide/commit/564eb622d20b731efac6680c23216f9caf54b1fc))
+  - Say "regardless of" in the `http.schannel*` deviation notes ([`3ecaf03`](https://github.com/GitoxideLabs/gitoxide/commit/3ecaf03fc793fb0f93e8167a07fc597ea068b9a3))
+  - Explain why `http.schannel*` keys apply for any TLS backend ([`09fe4b8`](https://github.com/GitoxideLabs/gitoxide/commit/09fe4b8a8d1c87d6f6ba793fa8c828bdccca1d5e))
+  - Merge pull request #3017 from GitoxideLabs/http-proxy-reqwest ([`26224bf`](https://github.com/GitoxideLabs/gitoxide/commit/26224bfc095345a1686cab66a679e12e642ae20f))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Expose implicit strings in configuration snapshots ([`c2e72b8`](https://github.com/GitoxideLabs/gitoxide/commit/c2e72b88b8378b07beab2a73a4c6bb73b485ead8))
+  - Review corrected-date walks and document the old Git truncation bug ([`6d02bc1`](https://github.com/GitoxideLabs/gitoxide/commit/6d02bc1ec56486b986f78d6b54088bfff1a8910b))
+  - Merge pull request #3288 from GitoxideLabs/url-matching ([`3bf152f`](https://github.com/GitoxideLabs/gitoxide/commit/3bf152f1519be2cb33df22902cbfdaf1963f22ea))
+  - Match clone and `.` URL rewrites against original bytes ([`0d8032b`](https://github.com/GitoxideLabs/gitoxide/commit/0d8032b45ef2276470b17f618d532fb1ceb36a60))
+  - Match remote URL rewrites against original bytes ([`d953ee4`](https://github.com/GitoxideLabs/gitoxide/commit/d953ee466486c991c53f1b4f533043314a609bae))
+  - Rank HTTP URL matches and preserve credential URL spelling ([`9019396`](https://github.com/GitoxideLabs/gitoxide/commit/90193960428d6cf5d29b3e9cc36fdf389929e7ce))
+  - Merge pull request #3285 from pengzh1/fix/gix-url-preserve-host-case ([`7a76d99`](https://github.com/GitoxideLabs/gitoxide/commit/7a76d99d4ec8806940a21d3e44502e012be7b1f1))
+  - Review ([`59c18c0`](https://github.com/GitoxideLabs/gitoxide/commit/59c18c0bb72cba1d9edb795e7f2f64939da01952))
+  - Merge pull request #2853 from GitoxideLabs/odb-parallelism ([`9fd2e0d`](https://github.com/GitoxideLabs/gitoxide/commit/9fd2e0d934d4e38eb26c27fc2b14f18768aa7be8))
+  - Preserve object refresh overrides across unrelated config edits ([`ce74796`](https://github.com/GitoxideLabs/gitoxide/commit/ce74796f836fc13b57de558cea4e62f444cb9ac9))
+  - Match credential URL hosts without regard to case like Git ([`21890b8`](https://github.com/GitoxideLabs/gitoxide/commit/21890b81ee23264cef8025143bf47cc37d3b93aa))
+  - Merge pull request #3282 from GitoxideLabs/gitoxide-core-perf ([`b86e3e2`](https://github.com/GitoxideLabs/gitoxide/commit/b86e3e242dd98c517a0914a0df2d2c677d48f532))
+  - Wait for the embedded fsmonitor server to exit in tests ([`ee88a9d`](https://github.com/GitoxideLabs/gitoxide/commit/ee88a9d1c61843fdd1777001fa7da23bf4f72eed))
+  - Merge pull request #3270 from pengzh1/fix/imara-diff-keep-line-endings ([`242ca24`](https://github.com/GitoxideLabs/gitoxide/commit/242ca244642a5501b1bbc284be36c1bdc855d567))
+  - Make blob diff line terminators configurable ([`d7e5a6b`](https://github.com/GitoxideLabs/gitoxide/commit/d7e5a6bcab729b19cb43f8da86c542e8cc37f064))
+  - Retain line terminators in blob diff callbacks ([`6ef9461`](https://github.com/GitoxideLabs/gitoxide/commit/6ef94619f2b59ed4c7734ad9998d5d838eea443c))
+  - Merge pull request #3276 from 10ne1/reject-compat-object-format ([`d5b9f2d`](https://github.com/GitoxideLabs/gitoxide/commit/d5b9f2d8e91dd158853848a506be6f8e4b79c9ae))
+  - Reject unknown repository extensions in format version 1 ([`39234c0`](https://github.com/GitoxideLabs/gitoxide/commit/39234c0d9fd8d2ed2554f7225eb90ddafce7896f))
+  - Review ([`2a43bd5`](https://github.com/GitoxideLabs/gitoxide/commit/2a43bd5ddb875ebd81a35a2d0e82ad86f41260ae))
+  - Refuse repositories with `extensions.compatObjectFormat` ([`e9e8d2c`](https://github.com/GitoxideLabs/gitoxide/commit/e9e8d2cd6272371a3bc077822679e3fc7f0336af))
+  - Merge pull request #3249 from OlegStotsky/fix-vanished-loose-refs ([`c195542`](https://github.com/GitoxideLabs/gitoxide/commit/c195542db4029da599fe98abc59a679fa00e0979))
+  - Reject shallow-file overrides during fetch ([`9e0ec2e`](https://github.com/GitoxideLabs/gitoxide/commit/9e0ec2eb7d8a875a88544fd6d6cbfb4648aac7d5))
+  - Merge pull request #3274 from GitoxideLabs/fix-fuxx ([`f9b2c54`](https://github.com/GitoxideLabs/gitoxide/commit/f9b2c547f40390dbe4aab241765b56173cdb21b7))
+  - Configure object and entry size limits by trust ([`488ed29`](https://github.com/GitoxideLabs/gitoxide/commit/488ed297bd769821ef4af6b1b22b562bdc1cdade))
+  - Merge pull request #3255 from sambrightman/dirwalk-ignored-and-empty-collapse ([`43687a6`](https://github.com/GitoxideLabs/gitoxide/commit/43687a6cb9a167397ed5902865ac76171e7c83f1))
+  - Review ([`9834f2a`](https://github.com/GitoxideLabs/gitoxide/commit/9834f2a8e01bed4b69413cff74e00e30beec776e))
+  - Merge pull request #3253 from pengzh1/fix/mailmap-keep-non-ascii-whitespace ([`9615ec5`](https://github.com/GitoxideLabs/gitoxide/commit/9615ec504d7295719961fd16918637f55c84e5a1))
+  - Reject padded `gpg.minTrustLevel` values ([`b210b60`](https://github.com/GitoxideLabs/gitoxide/commit/b210b609992f63b8318bc1a22cf6abb3c49fa647))
+  - Match Git whitespace rules for `core.abbrev` ([`f01ec30`](https://github.com/GitoxideLabs/gitoxide/commit/f01ec3010bd56f26caea5cfad13112bc3f05e0db))
+  - Preserve configured credential helper and username values ([`06181f2`](https://github.com/GitoxideLabs/gitoxide/commit/06181f21d62f90ca99b66d7a7cb6768b51bf97e3))
+  - Preserve worktree lock whitespace and report read errors ([`1696dbe`](https://github.com/GitoxideLabs/gitoxide/commit/1696dbe93b8ed7b73d4e6accfc6530b1f6a8972a))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Expose process interrupts through the predicate ([`b109cf6`](https://github.com/GitoxideLabs/gitoxide/commit/b109cf6932d23d026591308603de86fa5fbb85ec))
+  - Accept cancellation predicates in fetch and checkout ([`0c3330b`](https://github.com/GitoxideLabs/gitoxide/commit/0c3330b7c78995db29e86cddad3a04be849b737e))
+  - Keep repository open options sendable for serial status ([`57168c1`](https://github.com/GitoxideLabs/gitoxide/commit/57168c1315a5ad1186ef4b28989a85d9b28ed3c1))
+  - Merge pull request #3245 from GitoxideLabs/rust-1.100-alloc ([`82621c6`](https://github.com/GitoxideLabs/gitoxide/commit/82621c6fee3b2fb89c38e5af5859d2c5cd2cf4ac))
+  - Apply configuration overrides based on repository trust ([`429ecb7`](https://github.com/GitoxideLabs/gitoxide/commit/429ecb71635527c22b557606daa2bd18780bb073))
+  - Drop per-allocation limits ([`167aef0`](https://github.com/GitoxideLabs/gitoxide/commit/167aef057e14c1b139e96a13b102c2b8a38cf2df))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Select the commit-graph in `revision_graph()` ([`ae5006c`](https://github.com/GitoxideLabs/gitoxide/commit/ae5006cad58a1baddd82a725447a1c7ecbdd4315))
+  - Let revision graphs own their commit-graph cache ([`6f25c9c`](https://github.com/GitoxideLabs/gitoxide/commit/6f25c9cb3572e146d043a5574cc65bdc2162fd0c))
+  - Query commit containment with reusable revision graphs ([`4eec31c`](https://github.com/GitoxideLabs/gitoxide/commit/4eec31cbc1fd1c22c9bf39d621d011e8d3fcf4b0))
+  - Resolve inherited submodule branches ([`5fa1d71`](https://github.com/GitoxideLabs/gitoxide/commit/5fa1d71913791fa8378ffbf99f1d3d7dd1fdffec))
+  - Honor mirror remotes in push tracking ([`e1e3895`](https://github.com/GitoxideLabs/gitoxide/commit/e1e3895e7475d54c1f8b2d3cc44284bf93186ea1))
+  - Distinguish remote selectors from symbolic names ([`54cf241`](https://github.com/GitoxideLabs/gitoxide/commit/54cf2414c71827b811fb24d53fdb8d7617ac8b58))
+  - Avoid symlink probes during status streaming ([`1e173bf`](https://github.com/GitoxideLabs/gitoxide/commit/1e173bf0491573e3f52b1f3038758c8d7e89363c))
+  - Add scoped configuration section filter overrides ([`5508ec7`](https://github.com/GitoxideLabs/gitoxide/commit/5508ec70de0e9f46c43b67084b20e74fc9a6acf1))
+  - Expose upstream ahead/behind counts ([`874489d`](https://github.com/GitoxideLabs/gitoxide/commit/874489defaf35388292b4c2a8747affe0a9b7c54))
+  - Resolve branch tracking refs without loading remote URLs ([`2ee206d`](https://github.com/GitoxideLabs/gitoxide/commit/2ee206d3b3e8eb803793dd4759ffcd35f65fd4bd))
+  - Add a reusable cache for revision walks with hidden tips ([`be40931`](https://github.com/GitoxideLabs/gitoxide/commit/be4093134cf1e4ade9ed1e029fe019c91b50a7be))
+  - Merge pull request #3246 from daniel-kindl/fix-histogram-git-parity ([`2bcb31d`](https://github.com/GitoxideLabs/gitoxide/commit/2bcb31df9f05fb1375e82f76521ac16ed5dbdf09))
+  - Review ([`c6cba81`](https://github.com/GitoxideLabs/gitoxide/commit/c6cba814e7928da31b73753f26153749740f52f1))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3240 from GitoxideLabs/validate-pack-offsets-on-lookup ([`5f8e26f`](https://github.com/GitoxideLabs/gitoxide/commit/5f8e26f31a49b393e4357eb5109bf8d2ac196d8a))
+  - Merge pull request #3236 from GitoxideLabs/fix-gix-protocol ([`9abb531`](https://github.com/GitoxideLabs/gitoxide/commit/9abb53183a296185fc4e98376bc4ab895f39c2fe))
+  - Merge pull request #3233 from GitoxideLabs/publish-testtools ([`06ab439`](https://github.com/GitoxideLabs/gitoxide/commit/06ab439f13287279415a032f3128eb9395a6bb7e))
+  - Keep `gix` and `gix-protocol` docs valid without networking ([`b67b640`](https://github.com/GitoxideLabs/gitoxide/commit/b67b6403bcaefa562e1119d94332a112a98129b3))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.91.0 (2026-11-22)
 
 ### Bug Fixes (BREAKING)
@@ -973,7 +2746,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 109 commits contributed to the release.
+- 110 commits contributed to the release.
 - 31 days passed between releases.
 - 53 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 13 unique issues were worked on: [#3089](https://github.com/GitoxideLabs/gitoxide/issues/3089), [#3090](https://github.com/GitoxideLabs/gitoxide/issues/3090), [#3095](https://github.com/GitoxideLabs/gitoxide/issues/3095), [#3096](https://github.com/GitoxideLabs/gitoxide/issues/3096), [#3100](https://github.com/GitoxideLabs/gitoxide/issues/3100), [#3102](https://github.com/GitoxideLabs/gitoxide/issues/3102), [#3103](https://github.com/GitoxideLabs/gitoxide/issues/3103), [#3112](https://github.com/GitoxideLabs/gitoxide/issues/3112), [#3114](https://github.com/GitoxideLabs/gitoxide/issues/3114), [#3128](https://github.com/GitoxideLabs/gitoxide/issues/3128), [#3133](https://github.com/GitoxideLabs/gitoxide/issues/3133), [#3167](https://github.com/GitoxideLabs/gitoxide/issues/3167), [#3189](https://github.com/GitoxideLabs/gitoxide/issues/3189)
@@ -1012,6 +2785,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3189](https://github.com/GitoxideLabs/gitoxide/issues/3189)**
   - Honor directory hints in `AttributeStack::at_entry()` ([`9bb7d88`](https://github.com/GitoxideLabs/gitoxide/commit/9bb7d88f1bda647108752aed4b3fef5d0652d225))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Drop orphaned release metadata from `gix` ([`aab2dcc`](https://github.com/GitoxideLabs/gitoxide/commit/aab2dcce867a68c1ad88d9c1b0f69c2df4624b53))
   - Change `gix_ref::Reference` to `Reference<'repo>` and `attached.repo` to `.repo()` ([`3af2f76`](https://github.com/GitoxideLabs/gitoxide/commit/3af2f76b9d2e96823b5c7c9afe0f5fc5b4cc5e27))

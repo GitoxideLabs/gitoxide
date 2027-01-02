@@ -5,6 +5,163 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.38.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-67c2dccaba23e7bf171b68f5fe3b6c8664eecb36/> give `worktree` a single summary
+  `rustdoc` joins documentation from where a module is declared with
+  documentation in its own file, without a paragraph break. The page
+  therefore opened with two overlapping summaries. Start with the
+  attribute that the module implements, and describe how it does so in a
+  separate paragraph.
+
+### New Features
+
+- <csr-id-1c975cdb6c0cf9d64a06b050e7beab1f047c5e69/> choose the CRLF round-trip policy per conversion
+  <!-- agent -->
+  Staging, diff, and other readers may need different CRLF round-trip
+  checks while sharing the same filter configuration.
+  
+  Add a per-call override and keep the configured check as the default
+  for callers of the existing conversion method.
+- <csr-id-bc14a9e778b8ba0c6aeca476a3a93d418cee1c1c/> add opt-in clean filter error reporting
+  <!-- agent -->
+  When a clean filter fails, comparing raw worktree bytes can report a
+  modification even if the cleaned bytes would match the stored blob.
+  
+  Add `Pipeline::set_fail_on_clean_filter_error()` to report unresolved
+  drivers and failed clean operations. Retain the filter name and any
+  underlying cause in `CleanFilterError`, including failures while reading
+  streamed output. `Pipeline::must_apply_clean_filter()` lets callers
+  check a path before taking a shortcut that skips conversion.
+  
+  Skip configured drivers with no clean command or process, and process
+  drivers whose handshake omits `clean`. If a process aborts an advertised
+  clean operation, report the failure on subsequent paths too.
+  
+  Reap children after failed handshakes and protocol reads so a scan can
+  continue without accumulating child processes or reusing a dead filter.
+  Accept successful single-file filters that close stdin before consuming
+  all their input.
+
+### Bug Fixes
+
+- <csr-id-34b8c5d212565276081ed8a4cf4706f95134c335/> ignore `-working-tree-encoding` and `ident` with a value like Git
+  `-working-tree-encoding` was an error, just like `working-tree-encoding` without
+  a value. Git only rejects the latter. It ignores the attribute if it is unset or
+  empty, which makes it possible to exclude some paths from a more general pattern:
+  
+      *.txt working-tree-encoding=UTF-16
+      /docs/*.txt -working-tree-encoding
+  
+  `ident=<value>` enabled the `ident` filter, but Git only does so for `ident`
+  without a value.
+  
+  Git implements this in `git_path_check_encoding()` and `git_path_check_ident()`
+  in `convert.c`. The former seems to reject the unset attribute as well, but
+  returns early as its value is an empty string. `t0028-working-tree-encoding.sh`
+  covers both forms.
+- <csr-id-02cbda86570349389561db9931f8e3583f886b94/> preserve pathname bytes in process filter requests
+  <!-- agent -->
+  A process-filter pathname may end in a space or a no-break space. Match Git text
+  packet framing by removing only one optional final LF from commands and metadata
+  instead of trimming payload whitespace.
+
+### Performance
+
+- <csr-id-bd8879686b86d0ba6f9a9a2fcd26436c14ebe8a2/> speed up line-ending detection and conversion
+  Every byte of a file is looked at if `text` attributes or `core.autocrlf` make
+  it a candidate for line-ending conversion, both when turning it into what's
+  stored in Git for `status`, `add` or `diff`, and when checking it out.
+  Most of that time was spent in `eol::Stats::from_bytes()`, which examined one
+  byte at a time with branches that are hard to predict. That took longer than
+  hashing the same data, even though most files have no carriage return at all,
+  so nothing was done with the result.
+  
+  ### Changes
+  
+  * `eol::Stats::from_bytes()` counts without branches, which compilers turn into
+    vector instructions. Text typically has no control characters besides tabs
+    and line endings, which saves the second pass that tells the others apart.
+  * `eol::convert_to_git()` returns early if there is no carriage return, unless
+    a round-trip check is requested and a checkout would add them.
+  * `eol::convert_to_git()` and `eol::convert_to_worktree()` don't gather
+    statistics when detecting text if there is a null byte within the first 8000
+    bytes, as that makes it binary. `gix-diff` and `gix-merge` use the same
+    shortcut.
+  * `eol::convert_to_git()` turns CRLF into LF by searching for it and copying
+    everything in between. When CRLFs are frequent (about one or more per
+    16 bytes), keep copying byte by byte.
+  
+  What these functions return, including errors, warnings and whether they query
+  the index, is unchanged.
+  
+  ### Benchmarks
+  
+  These are the medians of 41 interleaved `--release` runs on an Apple M4 Pro.
+  Each run converts the 2614 `.rs`, `.md`, `.toml`, `.sh` and `.txt` files of this
+  repository once (31.5 MiB, 49 bytes per line), as they are or with CRLF.
+  The filter benchmark collects round-trip warnings in memory and returns no
+  object from the index callback; it does not include filesystem access.
+  
+  | conversion                                   | before  | after   | speedup |
+  |----------------------------------------------|--------:|--------:|--------:|
+  | to Git, `text=auto`, LF files                | 21.0 ms | 0.54 ms |     39x |
+  | to Git, `core.autocrlf=true`, LF files       | 21.0 ms | 2.15 ms |    9.8x |
+  | to Git, `text=auto`, CRLF files              | 45.5 ms | 14.5 ms |    3.1x |
+  | to worktree, `core.autocrlf=true`, LF files  | 33.9 ms | 14.6 ms |    2.3x |
+  | to worktree, `core.autocrlf=true`, CRLF files| 21.3 ms | 2.11 ms |     10x |
+  | `eol::Stats::from_bytes()`, LF files         | 21.2 ms | 1.88 ms |     11x |
+  
+  Converting the 282 binary test fixtures of this repository (111 MiB) to Git
+  takes 0.52 ms instead of 107 ms with `text=auto`, and a few microseconds with
+  `core.autocrlf=true`, which is also what it takes to check them out.
+  
+  In a single-threaded `gix status --no-write` on the LF corpus, changing
+  mtimes forced all 2614 files to be read and hashed. With `text=auto`, the
+  median of 21 paired runs fell from 111 ms to 66 ms; with `-text`, both
+  builds took about 67 ms.
+  
+  Tiny files can regress: for example, converting 31 bytes of forced text
+  consisting of 15 CRLFs and a printable byte took about 49 ns instead of 34 ns.
+  On x86-64, counting compiles to SSE2 instructions, but it was only run with
+  Rosetta 2.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 15 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 6 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3392 from GitoxideLabs/implicit-core-autocrlf ([`47d1db0`](https://github.com/GitoxideLabs/gitoxide/commit/47d1db0d9049a8ad67f9976c426ddf682bfbcb8f))
+  - Choose the CRLF round-trip policy per conversion ([`1c975cd`](https://github.com/GitoxideLabs/gitoxide/commit/1c975cdb6c0cf9d64a06b050e7beab1f047c5e69))
+  - Merge pull request #3412 from izzetemredemir/unset-worktree-encoding ([`fed0e3f`](https://github.com/GitoxideLabs/gitoxide/commit/fed0e3ffb5013fd9ab29e206d88ef99a4bd7f550))
+  - Review ([`576d3d5`](https://github.com/GitoxideLabs/gitoxide/commit/576d3d51584c78d34e5adf7eded3167f0fca46c9))
+  - Ignore `-working-tree-encoding` and `ident` with a value like Git ([`34b8c5d`](https://github.com/GitoxideLabs/gitoxide/commit/34b8c5d212565276081ed8a4cf4706f95134c335))
+  - Merge pull request #3422 from EliahKagan/claude/undoubled-module-docs ([`47eca4e`](https://github.com/GitoxideLabs/gitoxide/commit/47eca4ec75fb346c06549b38ba644ff312f7c5ea))
+  - Give `worktree` a single summary ([`67c2dcc`](https://github.com/GitoxideLabs/gitoxide/commit/67c2dccaba23e7bf171b68f5fe3b6c8664eecb36))
+  - Merge pull request #3343 from GitoxideLabs/status-filter-skip ([`f8a4df3`](https://github.com/GitoxideLabs/gitoxide/commit/f8a4df3e1860e883a6f154b22b762496de140a8d))
+  - Add opt-in clean filter error reporting ([`bc14a9e`](https://github.com/GitoxideLabs/gitoxide/commit/bc14a9e778b8ba0c6aeca476a3a93d418cee1c1c))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Review ([`4b5b20d`](https://github.com/GitoxideLabs/gitoxide/commit/4b5b20d3da0741f44f49d7f2c0b982c911f4291b))
+  - Speed up line-ending detection and conversion ([`bd88796`](https://github.com/GitoxideLabs/gitoxide/commit/bd8879686b86d0ba6f9a9a2fcd26436c14ebe8a2))
+  - Merge pull request #3253 from pengzh1/fix/mailmap-keep-non-ascii-whitespace ([`9615ec5`](https://github.com/GitoxideLabs/gitoxide/commit/9615ec504d7295719961fd16918637f55c84e5a1))
+  - Preserve pathname bytes in process filter requests ([`02cbda8`](https://github.com/GitoxideLabs/gitoxide/commit/02cbda86570349389561db9931f8e3583f886b94))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.37.0 (2026-11-22)
 
 ### New Features (BREAKING)
@@ -79,7 +236,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 19 commits contributed to the release.
+- 20 commits contributed to the release.
 - 31 days passed between releases.
 - 3 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3166](https://github.com/GitoxideLabs/gitoxide/issues/3166)
@@ -93,6 +250,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3166](https://github.com/GitoxideLabs/gitoxide/issues/3166)**
   - Match Git's expanded ident spelling ([`40e93ba`](https://github.com/GitoxideLabs/gitoxide/commit/40e93ba807ed55227d6707906ed7de463e9763a9))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))

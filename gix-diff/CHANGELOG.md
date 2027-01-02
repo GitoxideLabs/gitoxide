@@ -5,6 +5,206 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.72.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-d7450962bca091b10b9762688b6ed76ca3cc9d24/> give `unified_diff` and `tracker` one summary each
+  `rustdoc` joins documentation from where a module is declared with
+  documentation in its own file, without a paragraph break. Each page
+  therefore opened with two overlapping summaries. Keep the more specific
+  one, in the module's own file.
+
+### New Features
+
+- <csr-id-eaca86bcf4c0e455c9084c80afbc61a386316350/> render missing-newline markers in unified hunks
+  <!-- agent -->
+  With original line endings in the tokens, the renderer can distinguish
+  an unterminated line from one ending in LF. Expose an explicit constructor
+  that emits Git's marker so callers can render patches for final-newline
+  changes. Compare the raw hunk bodies and markers against Git.
+- <csr-id-53a7f1d671ac836c6f0448f4edf4032abed3c195/> expose patch tokenization without line terminators
+  <!-- agent -->
+  Some callers use blob diffs to compare line content and want to treat
+  LF, CRLF, and a missing final newline equally. Provide a method on
+  `TextChange` that prepares that comparison from validated text and
+  retains a lone carriage return as line content.
+
+### Bug Fixes
+
+- <csr-id-a42ff42559325b5589de87e8a2feaea29d452950/> warn about irreversible line endings during diff
+  <!-- agent -->
+  Diff reads worktree contents to compare them. Git's
+  `diff_populate_filespec()` downgrades the fatal CRLF round-trip check
+  to a warning so it can still show the change.
+  
+  Compare the normalized worktree data with `git diff` under explicit
+  `core.safecrlf=true`.
+- <csr-id-a6da75561a18eb0a0b5e11d5fbf1cc7b47df7953/> honor bare diff attributes and resolve driver fallbacks like Git
+  <!-- agent -->
+  The distinction between `diff`, `-diff` and `diff=name` applies to
+  ordinary diffs as well as rename scoring. Only regular files select
+  path-specific drivers. Missing and unknown names fall back to the
+  configured `default` driver, unlike built-in language drivers.
+  
+  Compare both object and worktree classification with Git numstat
+  for identical NUL-containing files under different attributes.
+  
+  For symlinks, pass the target bytes to a configured default
+  `textconv` through the same temporary-file path as stored blobs.
+  Only override binary classification when conversion actually runs;
+  raw mode and rename scoring must still respect `binary=true`.
+- <csr-id-000f0cc143bdd199c22fa0d255a39ff7b18436fa/> cache converted blobs by path as well as object ID
+  <!-- agent -->
+  A single blob can have different drivers and worktree conversions
+  at different paths, even on opposite sides of the same diff. Clearing
+  the cache between comparisons cannot help in that case. Include the
+  path in the object cache key and distinguish links from regular files
+  for both object and worktree sources.
+- <csr-id-7d0a2db64efc25bcf4fddfb779381da63fa700f6/> exclude empty worktree sources from rewrite scoring
+  Known empty blobs are excluded by object ID when `track_empty` is
+  disabled. With an unhashed worktree file, emptiness only becomes known
+  after reading and applying clean filters. The similarity check rejected
+  an empty destination but accepted an empty source against a nonempty
+  destination at a zero threshold, reporting a spurious rename or copy.
+  
+  Reject either empty side before scoring. Leave zero-score matches
+  available to callers that explicitly enable empty-blob tracking.
+- <csr-id-b59b61043ed3b0c3faf8c0b16a584d453338bbcb/> preserve existing line endings in rendered hunks
+  <!-- agent -->
+  A CRLF fallback separator caused an extra blank line after LF-terminated
+  tokens. Recognize the trailing LF in either kind of line ending and use
+  the configured separator for headers and lines that need one.
+
+### Changed (BREAKING)
+
+- <csr-id-f166fa9cec2d091bd6c0c3a532bef9fe75e8d6b9/> make `tree_with_rewrites()` take a cache factory
+  <!-- agent -->
+  Tree-only diffs with rewrite tracking disabled have no use for blob attributes.
+  Preparing a cache used to read global attribute files and, in a bare repository,
+  build a temporary index from `HEAD`. It could make `ein` file stats fail over
+  attribute configuration that the command never uses.
+  
+  `tree_with_rewrites()` now takes a fallible closure instead of a mutable
+  cache reference. To reuse a cache, replace `&mut cache` with
+  `|| Ok(&mut cache)`. The closure can also return an owned cache.
+  It runs only when tracking rewrites, before tree traversal starts, so a
+  setup error never leaves the caller with partial results.
+  
+  Use this in `gix` to skip cache setup for tree-only diffs. Line counts
+  still need a blob cache, but neither `stats()` nor the `ein` hours workers
+  need a second cache when rewrite tracking is disabled.
+  
+  Benchmark `for_each_to_obtain_tree()` on 1,000 first-parent tree pairs
+  from `git/git` at `dec13ab65fd`, with rewrites disabled. Across six warm
+  runs, the bare clone's median wall time fell from 406 ms to 95 ms
+  (77%), and median peak RSS went from 70.6 MiB to 65.8 MiB. In the
+  checkout, median wall time fell from 118 ms to 95 ms (20%), and median
+  peak RSS went from 68.3 MiB to 67.2 MiB.
+  
+  Median wall time for `Tree::changes().stats()` and
+  `ein tool estimate-hours` stayed within 1% of the parent.
+- <csr-id-534c1ec6bcb82c31fb4e881ef538056365ed109d/> accept a streaming `index::Source` on the left of `index()`
+  <!-- agent -->
+  A sorted, unconflicted tree only needs to supply paths, positions, modes
+  and object IDs. Requiring a full `gix_index::State` forces compact tree
+  caches to materialize every entry before comparing even a clean index.
+  
+  Let a source lend a decoded path for one visit and copy it only when a
+  change must retain it. Ordinary indices can still lend paths for the
+  entire diff. Exhaustive copy detection requests a second traversal.
+  
+  Callers relying on deref coercion to `gix_index::State` may need to
+  pass the dereferenced state explicitly.
+- <csr-id-0c3097b3c00385d0790ea65d5545cbacc8176974/> pass merge hints to `Tracker::emit()`
+  Really just needed for `gix-merge` to get even closer to Git rename tracking.
+  
+  <!-- agent -->
+  Merge callers can use exact file renames to suggest a destination
+  directory when multiple candidates share a basename. Try the suggested
+  pair at the basename similarity threshold before scoring the full matrix.
+  
+  Let callers prune sources after exact and basename matching when those
+  pairs supply enough evidence. Emit pruned sources as deletions.
+  
+  Pass `None` for the new `hints` argument in ordinary diffs.
+
+### New Features (BREAKING)
+
+- <csr-id-0b1b89f069faea24a56d5566a53201e34a029fe8/> support Git's built-in hunk headers and word patterns
+  <!-- agent -->
+  Recognizing `diff=rust` kept the `default` driver from overriding
+  binary detection, but lost the language before a patch could use it.
+  Keep the built-in selection alongside configured settings and prefer
+  the source language over the destination, as Git does in `diff.c`.
+  
+  Use the 28 languages in `userdiff.c` to find the section before each
+  hunk in `gix diff file` and expose `BuiltinDriver::words()` and
+  `word_input()` for word diffs. Compile the two matchers separately on
+  first use. Anchored longest matches keep operators like `<<=` intact.
+  
+  `HunkHeader` now borrows the section and `ConsumeBinaryHunkDelegate`
+  receives header bytes instead of `&str`. Even valid UTF-8 input can
+  produce a non-UTF-8 header at Git's 80-byte limit. `pipeline::Outcome`
+  and `platform::Resource` also gain a `builtin_driver` field.
+  
+  Cover every language and compare a multi-hunk patch and word changes
+  with Git. Cross-check the language fixtures in Git's `t4018` and
+  `t4034` at `b8df996a24`.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-61d64d59d2af4f57b70b8bbb9aa31bd05635b687/> keep line terminators so line counts and hunks match Git
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 30 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 13 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3392 from GitoxideLabs/implicit-core-autocrlf ([`47d1db0`](https://github.com/GitoxideLabs/gitoxide/commit/47d1db0d9049a8ad67f9976c426ddf682bfbcb8f))
+  - Warn about irreversible line endings during diff ([`a42ff42`](https://github.com/GitoxideLabs/gitoxide/commit/a42ff42559325b5589de87e8a2feaea29d452950))
+  - Merge pull request #3449 from GitoxideLabs/fix-curl-redirect ([`2df43bb`](https://github.com/GitoxideLabs/gitoxide/commit/2df43bb25904906a7a691a028e069637e41b1e26))
+  - Support Git's built-in hunk headers and word patterns ([`0b1b89f`](https://github.com/GitoxideLabs/gitoxide/commit/0b1b89f069faea24a56d5566a53201e34a029fe8))
+  - Merge pull request #3412 from izzetemredemir/unset-worktree-encoding ([`fed0e3f`](https://github.com/GitoxideLabs/gitoxide/commit/fed0e3ffb5013fd9ab29e206d88ef99a4bd7f550))
+  - Honor bare diff attributes and resolve driver fallbacks like Git ([`a6da755`](https://github.com/GitoxideLabs/gitoxide/commit/a6da75561a18eb0a0b5e11d5fbf1cc7b47df7953))
+  - Cache converted blobs by path as well as object ID ([`000f0cc`](https://github.com/GitoxideLabs/gitoxide/commit/000f0cc143bdd199c22fa0d255a39ff7b18436fa))
+  - Merge pull request #3422 from EliahKagan/claude/undoubled-module-docs ([`47eca4e`](https://github.com/GitoxideLabs/gitoxide/commit/47eca4ec75fb346c06549b38ba644ff312f7c5ea))
+  - Merge pull request #3419 from g4lb/perf-stats-one-cache ([`71b666d`](https://github.com/GitoxideLabs/gitoxide/commit/71b666d29e87b961e6ff394bd26db13fa2d7604a))
+  - Make `tree_with_rewrites()` take a cache factory ([`f166fa9`](https://github.com/GitoxideLabs/gitoxide/commit/f166fa9cec2d091bd6c0c3a532bef9fe75e8d6b9))
+  - Give `unified_diff` and `tracker` one summary each ([`d745096`](https://github.com/GitoxideLabs/gitoxide/commit/d7450962bca091b10b9762688b6ed76ca3cc9d24))
+  - Merge pull request #3400 from GitoxideLabs/worktree-notification-batching ([`20e23e8`](https://github.com/GitoxideLabs/gitoxide/commit/20e23e8a7f85d604fd43f307c2907e7e6c2d1846))
+  - Accept a streaming `index::Source` on the left of `index()` ([`534c1ec`](https://github.com/GitoxideLabs/gitoxide/commit/534c1ec6bcb82c31fb4e881ef538056365ed109d))
+  - Merge pull request #3365 from GitoxideLabs/pathspec-improvements ([`3a268c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a268c29b2bf0e9abb56322522b383a3524dbfb1))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Pass merge hints to `Tracker::emit()` ([`0c3097b`](https://github.com/GitoxideLabs/gitoxide/commit/0c3097b3c00385d0790ea65d5545cbacc8176974))
+  - Review ([`8a0ee7c`](https://github.com/GitoxideLabs/gitoxide/commit/8a0ee7cca03abea2b47e0098a3afaf7a83b6b18c))
+  - Exclude empty worktree sources from rewrite scoring ([`7d0a2db`](https://github.com/GitoxideLabs/gitoxide/commit/7d0a2db64efc25bcf4fddfb779381da63fa700f6))
+  - Merge pull request #3270 from pengzh1/fix/imara-diff-keep-line-endings ([`242ca24`](https://github.com/GitoxideLabs/gitoxide/commit/242ca244642a5501b1bbc284be36c1bdc855d567))
+  - Render missing-newline markers in unified hunks ([`eaca86b`](https://github.com/GitoxideLabs/gitoxide/commit/eaca86bcf4c0e455c9084c80afbc61a386316350))
+  - Preserve existing line endings in rendered hunks ([`b59b610`](https://github.com/GitoxideLabs/gitoxide/commit/b59b61043ed3b0c3faf8c0b16a584d453338bbcb))
+  - Expose patch tokenization without line terminators ([`53a7f1d`](https://github.com/GitoxideLabs/gitoxide/commit/53a7f1d671ac836c6f0448f4edf4032abed3c195))
+  - Keep line terminators so line counts and hunks match Git ([`61d64d5`](https://github.com/GitoxideLabs/gitoxide/commit/61d64d59d2af4f57b70b8bbb9aa31bd05635b687))
+  - Merge pull request #3246 from daniel-kindl/fix-histogram-git-parity ([`2bcb31d`](https://github.com/GitoxideLabs/gitoxide/commit/2bcb31df9f05fb1375e82f76521ac16ed5dbdf09))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.71.0 (2026-11-22)
 
 ### Bug Fixes
@@ -356,7 +556,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 25 commits contributed to the release.
+- 26 commits contributed to the release.
 - 31 days passed between releases.
 - 7 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3115](https://github.com/GitoxideLabs/gitoxide/issues/3115)
@@ -370,6 +570,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3115](https://github.com/GitoxideLabs/gitoxide/issues/3115)**
   - Retain staged deletions behind intent-to-add entries ([`c2afcd1`](https://github.com/GitoxideLabs/gitoxide/commit/c2afcd18002e925f7d8a05fb2bd5666ac5eeae9f))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))
   - Remove merge directory metadata from tree diffs ([`5a235a7`](https://github.com/GitoxideLabs/gitoxide/commit/5a235a7263c22eafe890c309b3aa8f2e860068a1))

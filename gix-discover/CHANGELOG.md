@@ -5,6 +5,214 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.59.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-1444979eb580e955083e0c2bfcce6f8b4d5be158/> add `repository::trust_with_common_dir()`
+  <!-- agent -->
+  A caller that already knows which common directory it will open should
+  check that directory rather than rediscovering it via `commondir`.
+  Accept an optional checkout as well so the caller can include it in
+  the initial ownership decision.
+
+### Bug Fixes
+
+- <csr-id-e7ae213822b22ff825db06d811fc051605e33392/> keep relative discovery paths usable from the supplied working directory
+  This is me asking to rewrite the discovery based on a few principles
+  which I had in mind upon inception:
+  
+  - relative and unnormalised inputs cause simiarly looking outputs
+  - minimize IO
+  
+  <!-- agent -->
+  Several fixes in this stack stemmed from using the path we wanted to
+  return as the cursor for discovery. Popping the last relative component
+  could leave an empty bare repository path. Reconstructing a checkout
+  from a shared Git directory could also select a different worktree.
+  
+  Probe and check ownership at one absolute path. Resolve the start
+  before following parents, applying ceilings or interpreting a final
+  symlink. A direct hit on an ordinary directory still avoids walking
+  its components. Follow Git's probe order even inside a directory
+  named `.git`, and skip the redundant index lookup for that name.
+  
+  Choose the returned spelling once, keeping the literal `.git` when
+  the checkout depends on it. Verify a competing spelling against the
+  checkout, and avoid relative ascents above a symlinked working
+  directory when its lexical and physical parents can disagree.
+  Use `.` for the current directory, including linked checkouts.
+  
+  Document the working directory and spelling requirements. Cover
+  relative bare and linked results, symlinked Git directories, relative
+  ceilings and Git's choice between two valid nested candidates.
+- <csr-id-d94d7d5a9d049f0baa4ce743b8f5040f1dff4d63/> resolve gitfile targets before checking trust
+  <!-- agent -->
+  Gitfiles can refer to a symlink or contain parent components after a
+  symlink. Resolve the target before detection so reconstruction and
+  ownership checks use the same Git directory.
+- <csr-id-ebbd310821533fadb8dc0eb0a2bee0af7605f6e6/> preserve the checked checkout when shortening paths
+  <!-- agent -->
+  A symlink in the configured working directory can give lexical parent traversal
+  a different depth from filesystem traversal. Verify the checkout behind each
+  rewritten spelling so callers open the path whose ownership discovery checked.
+- <csr-id-98cf35489f813cbf5bdff373a5cf8596ae9b0e01/> return the checkout checked during symlink traversal
+  <!-- agent -->
+  Two checkout paths can share a Git directory. Compare their checkout
+  paths before preserving the caller's spelling so the discovered
+  worktree matches the one used to compute trust.
+- <csr-id-8a7c49d047542a0de6a732b90a8de81ff4efc947/> use `Options::current_dir` for relative repository probes
+  <!-- agent -->
+  Relative inputs were validated against the configured working directory,
+  but later metadata and repository probes still used the process directory.
+  This could select a different repository. Use the same base throughout,
+  keeping relative result paths relative to it.
+  
+  Retain the literal `.git` component when reconstructing the checkout,
+  and resolve the joined input before probing when a symlink precedes
+  `..` so that gitfiles resolve from the physical directory.
+- <csr-id-91040d4287807681a06b44dfde566722039e8f4d/> keep bare repository paths during relative discovery
+  <!-- agent -->
+  A search from `.` in a bare repository's `objects` directory finds
+  the bare parent. Git accepts that ancestor as the git directory, but
+  discovery passed it to the path shortener for literal `.git` paths.
+  This asserted in debug builds and could return a fabricated path in
+  release builds.
+  
+  Shorten only candidates with a literal `.git` component. The
+  regression failed at the assertion before the fix. The discovery
+  suite passed with the two disk-image tests omitted or skipped.
+- <csr-id-0715977387aa196eb3c89d6d2b582d8badd12881/> match ceilings against the on-disk spelling of the start path
+  <!-- agent -->
+  On a case-insensitive volume, starting in `limit/sub` could miss a
+  ceiling named `Limit`. With lenient matching, discovery then opened
+  the repository above the ceiling instead of stopping as Git does.
+  
+  Git compares ceilings byte for byte against the path from `getcwd()`.
+  Obtain that spelling for the search path without changing the process
+  working directory, folding the case of configured ceilings, or changing
+  the path reported to the caller.
+  
+  On Linux and Android, `realpath()` can preserve the supplied case, so
+  read the kernel path through `/proc/self/fd` using an `O_PATH` directory
+  handle. Other Unix targets use native canonicalization. Keep the
+  resolved path if the lookup fails. On Windows, `gix_path` already uses
+  native path resolution.
+  
+  The regression uses Git to determine which spelling matches and checks
+  that only that spelling limits discovery.
+- <csr-id-4268ab74fcd905df1c84865bcaa83e6a4531c1c2/> stop before probing a ceiling directory
+  <!-- agent -->
+  The report reproduced a repository being selected even though its
+  own directory was configured as the ceiling. Git 2.54 exits 128 in
+  that case, as also covered by its `t1504-ceiling-dirs.sh`.
+  
+  Compare the ascent count against the ceiling before probing. The
+  reported height remains the number of steps to the ceiling. The
+  regression records Git's exit status and failed on the old code.
+- <csr-id-671d4dfb2f8cda59bbd4d78c1b13aa3108256467/> preserve trailing spaces in repository link paths
+  <!-- agent -->
+  Git removes only trailing CR and LF from a `.git` file with a `gitdir:` prefix
+  and from `commondir`. Broad whitespace trimming can redirect discovery to a
+  different directory or make a valid repository undiscoverable. Leave the reverse
+  linked-worktree `gitdir` reader unchanged.
+
+### Changed (BREAKING)
+
+- <csr-id-8a3f4016ec03a98613850e17e5f1ee8872f3fbf3/> return `upwards::Outcome` from `upwards()` and `upwards_opts()`
+  <!-- agent -->
+  A linked checkout and its private Git directory can yield the same
+  repository paths. Callers applying `safe.bareRepository` need to know
+  whether discovery followed a `.git` entry or matched a directory
+  itself, even when that directory is named `.git`.
+  
+  Keep the matching candidate, its original `repository::Kind`, the
+  successful probe and the trust level together. Use `Outcome::is_direct()`
+  to distinguish the probes and `Outcome::into_path()` to obtain the
+  former repository path. Validate paths during discovery so conversion
+  requires neither another filesystem lookup nor a new error path.
+
+### Performance (BREAKING)
+
+- <csr-id-4ef427921b2f457473377f03892e483c310ce3f8/> reuse resolved paths during discovery and repository opening
+  <!-- agent -->
+  Resolving a supplied working directory again after discovery costs a
+  second path walk and can fail if the options callback removes the
+  symlink. Return the physical directory in `Outcome::resolved_current_dir`
+  when discovery already resolved it. Let `gix` reuse that path without
+  forcing a lookup on direct hits.
+  
+  This breaks callers that construct or exhaustively destructure
+  `upwards::Outcome` because the struct is not `#[non_exhaustive]`.
+  Struct literals must supply `resolved_current_dir` (use `None` if the
+  base was not resolved). Patterns can ignore the new field with `..`.
+  The previous release did not expose `Outcome`, so this only affects
+  callers of the earlier version in this series.
+  
+  Keep a checkout or bare repository alias only if it still names the
+  repository whose ownership was checked. Use the link length as a hint
+  to re-read an exact absolute target. Otherwise use `realpath_strict()`
+  to preserve the spelling used by case-sensitive `gitdir:` conditions.
+  Check that a checkout alias also leaves its `.git` accessible within
+  the filesystem symlink limit.
+  
+  Check gitfile targets as written so `..` cannot hide a missing or
+  non-directory component. On Unix, skip the known physical prefix and
+  resolve the remaining components in order. Keep native whole-path
+  resolution on Windows.
+  
+  In the original macOS release-build comparison, a direct worktree
+  link with a supplied working directory took 37 Unix calls instead of
+  54. All 68 cases returned the same results, with fewer calls in 24
+  and no change in 44.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 27 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 12 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 1 unique issue was worked on: [#3387](https://github.com/GitoxideLabs/gitoxide/issues/3387)
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **[#3387](https://github.com/GitoxideLabs/gitoxide/issues/3387)**
+  - Stop before probing a ceiling directory ([`4268ab7`](https://github.com/GitoxideLabs/gitoxide/commit/4268ab74fcd905df1c84865bcaa83e6a4531c1c2))
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Reuse resolved paths during discovery and repository opening ([`4ef4279`](https://github.com/GitoxideLabs/gitoxide/commit/4ef427921b2f457473377f03892e483c310ce3f8))
+  - Keep relative discovery paths usable from the supplied working directory ([`e7ae213`](https://github.com/GitoxideLabs/gitoxide/commit/e7ae213822b22ff825db06d811fc051605e33392))
+  - Return `upwards::Outcome` from `upwards()` and `upwards_opts()` ([`8a3f401`](https://github.com/GitoxideLabs/gitoxide/commit/8a3f4016ec03a98613850e17e5f1ee8872f3fbf3))
+  - Add `repository::trust_with_common_dir()` ([`1444979`](https://github.com/GitoxideLabs/gitoxide/commit/1444979eb580e955083e0c2bfcce6f8b4d5be158))
+  - Resolve gitfile targets before checking trust ([`d94d7d5`](https://github.com/GitoxideLabs/gitoxide/commit/d94d7d5a9d049f0baa4ce743b8f5040f1dff4d63))
+  - Preserve the checked checkout when shortening paths ([`ebbd310`](https://github.com/GitoxideLabs/gitoxide/commit/ebbd310821533fadb8dc0eb0a2bee0af7605f6e6))
+  - Return the checkout checked during symlink traversal ([`98cf354`](https://github.com/GitoxideLabs/gitoxide/commit/98cf35489f813cbf5bdff373a5cf8596ae9b0e01))
+  - Use `Options::current_dir` for relative repository probes ([`8a7c49d`](https://github.com/GitoxideLabs/gitoxide/commit/8a7c49d047542a0de6a732b90a8de81ff4efc947))
+  - Keep bare repository paths during relative discovery ([`91040d4`](https://github.com/GitoxideLabs/gitoxide/commit/91040d4287807681a06b44dfde566722039e8f4d))
+  - Match ceilings against the on-disk spelling of the start path ([`0715977`](https://github.com/GitoxideLabs/gitoxide/commit/0715977387aa196eb3c89d6d2b582d8badd12881))
+  - Merge pull request #3431 from EliahKagan/claude/fix-exfat-fixture-detach ([`5fde445`](https://github.com/GitoxideLabs/gitoxide/commit/5fde44523cf0ce3d0e0ce84d2aea76b94ce6c682))
+  - Retry busy exFAT detaches by device instead of mount point ([`5f1c412`](https://github.com/GitoxideLabs/gitoxide/commit/5f1c4127be187064153a5bdaf4c4fde632628857))
+  - Merge pull request #3410 from yuxino/fix-rustdoc-redundant-monitor-links ([`4ef6b6f`](https://github.com/GitoxideLabs/gitoxide/commit/4ef6b6f18fa2210e5474b60625531c6784b1557a))
+  - Fix Clippy warnings from Rust 1.101 ([`53fba1b`](https://github.com/GitoxideLabs/gitoxide/commit/53fba1b0584364155257042b97630be2542e0111))
+  - Merge pull request #3376 from GitoxideLabs/ein-organise-fix ([`5bfba9e`](https://github.com/GitoxideLabs/gitoxide/commit/5bfba9e7ba5f4436f4b269a409d5a7187c02884f))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Retry busy exFAT detaches and refresh the macOS fixture archive ([`bfe4c13`](https://github.com/GitoxideLabs/gitoxide/commit/bfe4c133d748eacc073df0d5bcb19b1c0cb70c0d))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Upgrade Windows-specific dependencies ([`ecd4606`](https://github.com/GitoxideLabs/gitoxide/commit/ecd4606e82d904c63c466e90fbec627be76cd4ce))
+  - Merge pull request #3328 from GitoxideLabs/sharednet-review/5da5bfb1-F-18 ([`a7f25d2`](https://github.com/GitoxideLabs/gitoxide/commit/a7f25d257108f597ea24242b22088a52eb9509d7))
+  - Merge pull request #3253 from pengzh1/fix/mailmap-keep-non-ascii-whitespace ([`9615ec5`](https://github.com/GitoxideLabs/gitoxide/commit/9615ec504d7295719961fd16918637f55c84e5a1))
+  - Preserve trailing spaces in repository link paths ([`671d4df`](https://github.com/GitoxideLabs/gitoxide/commit/671d4dfb2f8cda59bbd4d78c1b13aa3108256467))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.58.0 (2026-11-22)
 
 ### Performance
@@ -29,7 +237,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 15 commits contributed to the release.
+- 16 commits contributed to the release.
 - 31 days passed between releases.
 - 1 commit was understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -41,6 +249,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))
   - Merge pull request #3198 from GitoxideLabs/fix-long-paths ([`c2c487c`](https://github.com/GitoxideLabs/gitoxide/commit/c2c487c550f3e0a7a07fb1a37f9039fef2869dbf))

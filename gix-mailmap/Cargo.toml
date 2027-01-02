@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-mailmap"
-version = "0.36.2"
+version = "0.37.0"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 license = "MIT OR Apache-2.0"
 description = "A crate of the gitoxide project for parsing mailmap files"
@@ -19,11 +19,11 @@ doctest = true
 serde = ["dep:serde", "bstr/serde", "gix-actor/serde"]
 
 [dependencies]
-gix-actor = { version = "^0.45.0", path = "../gix-actor" }
-gix-date = { version = "^0.19.0", path = "../gix-date" }
+gix-actor = { version = "^0.46.0", path = "../gix-actor" }
+gix-date = { version = "^0.20.0", path = "../gix-date" }
 bstr = { version = "1.12.0", default-features = false, features = ["std", "unicode"] }
-gix-error = { version = "^0.5.3", path = "../gix-error", features = ["bstr"] }
-gix-utils = { version = "^0.5.3", path = "../gix-utils" }
+gix-error = { version = "^0.5.4", path = "../gix-error", features = ["bstr"] }
+gix-utils = { version = "^0.6.0", path = "../gix-utils" }
 serde = { version = "1.0.114", optional = true, default-features = false, features = ["derive"] }
 
 document-features = { version = "0.2.0", optional = true }

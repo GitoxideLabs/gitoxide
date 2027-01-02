@@ -5,6 +5,262 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.66.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-a13edb190395d44a20064ecf477a883b5badb1e4/> allow exact hidden walks despite skewed commit dates
+  <!-- agent -->
+  The hidden walk could spend two steps of Git’s five-commit lookahead on
+  the same base as it acquired both colors. Six edges from the base, that
+  exposed a shared root which `git rev-list` correctly hid.
+  
+  Use `gix_revwalk::paint::Queue` for the hidden frontier. Keep parent
+  selection and predicates local to traversal: if a visible merge later
+  becomes hidden, follow even the parents skipped on its first visit.
+  Do not let metadata from earlier walks extend the lookahead.
+  
+  Add `require_exact(true)` to `Simple` and `topo::Builder` to disable the
+  graphless date cutoff. With a commit-graph, prefer exact ancestry even
+  where Git stops early: the seven-edge fixture records Git returning two
+  commits instead of one with a v1 graph.
+- <csr-id-f410d0c6bfd52d9737229fe643cf1eddac021608/> cache commit metadata across hidden walks
+  I must say that I don't like the internals of this, even though the cache
+  does provide a 2x speedup for now, in the common case.
+  The API is fine, and fits what's there, even though overall it's not great
+  because `hide*` is quite special.
+  
+  The only redeeming quality, besides being a speedup, is that it's in a plumbing
+  crate so it can be fixed at will.`
+  
+  <!-- agent -->
+  GitButler's oplog walks overlapping stack histories against a common
+  base, repeatedly looking up the same commits to determine what to hide
+  and which parents to follow.
+  
+  Add `Simple::hide_with_cache()` so breadth-first walks can share a
+  caller-owned metadata cache. Populate it while computing the hidden
+  frontier and reuse available entries during visible traversal. Scope
+  the cache to one object lookup and commit-graph snapshot, and compute
+  visibility flags and date cutoffs afresh for each walk.
+
+### Bug Fixes
+
+- <csr-id-05f4e8ac62bdf42e6a183720592550e1f166e1e1/> rebuild topological walks after graph fallback
+  <!-- agent -->
+  Codex review found that a failed parent edge could leave cached
+  graph timestamps, parent ranges, indegrees, and queue keys in use.
+  Restart the walk from the object database once an edge fails.
+  Reuse predicate decisions and skip commits already returned.
+  
+  Store graph-only metadata separately. Graphless first-parent ranges
+  keep only the first parent in the topological walk. Their separate
+  hidden-frontier pass still follows the necessary side ancestry.
+  
+  A corrupt octopus fixture checks object timestamps and generations
+  after fallback, result order against Git, and a late fallback with
+  no repeated results or predicate calls. The traversal suite passed
+  for SHA-1 and SHA-256.
+  
+  In paired SHA-1-only release runs, peak RSS for 800,000 linear
+  commits fell from 65.61 to 52.31 MiB and was 86.27 MiB before the
+  original caching change. A 250,000-commit merge-heavy first-parent
+  range went from 134.67 to 114.53 MiB. Both workloads matched output.
+  
+  On the 17,743-commit Gitoxide clone, the follow-up changed full
+  graph-backed time from 2.58 to 2.80 ms and object-database time from
+  91.26 to 93.99 ms. The first 1,000 graph-backed commits stayed at
+  0.26 ms. All checked output fields matched.
+
+### Performance
+
+- <csr-id-7214774fdb164c4259b105a620ba56497c133068/> stop when cached paint hides every visible tip
+  <!-- agent -->
+  Counting exclusions reported by `insert()` missed tips hidden while
+  `pop()` propagated paint through commits already in memory. A hidden
+  child and its visible parent took six object reads even though the two
+  inputs already proved the range was empty.
+  
+  Check the tips after propagating hidden paint and before loading more
+  parents. Once hidden, a tip can be skipped on all subsequent checks.
+  Cover one and two visible tips with and without shared metadata and
+  assert that only the inputs are read.
+- <csr-id-2b1b43cdf7ff3124101cf7b33ed71576624b273a/> defer older hidden branches with corrected dates in `commit::Simple`
+  <!-- agent -->
+  Ordering by depth can make `Simple` expand an old hidden branch before a
+  shallow, recent visible branch reaches its hidden boundary. Corrected dates
+  keep children ahead of their parents while letting the painter defer that
+  older work. Use one generation scale for the whole graph: fall back to v1
+  for mixed chains and keep the raw-date heuristic for commits without a
+  usable generation. Leave the visible walk ordering unchanged.
+  
+  A/B against `4838b43732` on Apple M4 Max (macOS 27.2.1, `rustc 1.100.0`,
+  release builds, same SHA-1 v2 commit-graphs). Median microseconds per walk
+  from nine interleaved batches of about 100 ms, after warming the graph.
+  The cached mode starts with an empty metadata map per walk. The timed
+  region collects the visible IDs but excludes opening the ODB and graph.
+  Visible counts and order checksums matched in every case.
+  
+  | Workload | `hide()` before → after (µs) | `hide_with_cache()` before → after (µs) | Metadata entries before → after |
+  | --- | ---: | ---: | ---: |
+  | Gitoxide `v0.55.0..1c6cc96f44` (2,175 visible) | 476 → 477 | 524 → 410 | 2,313 → 2,313 |
+  | Gitoxide `v0.62.0..1c6cc96f44` (289 visible) | 58.0 → 58.2 | 51.3 → 50.7 | 302 → 302 |
+  | Synthetic older, deeper hidden branch | 2,923 → 0.482 | 3,191 → 0.458 | 24,002 → 3 |
+  | Synthetic newer, shallower hidden branch | 0.502 → 2,449 | 0.522 → 2,622 | 3 → 20,003 |
+  
+  The longer real range took 21–22% less time with `hide_with_cache()`
+  across two runs; plain `hide()` was essentially unchanged on both real
+  ranges. The synthetic cases each yield a single commit just above a
+  hidden parent. Their other hidden tip heads a separate 24,000-commit
+  older/deeper chain or a 20,000-commit newer/shallower chain, respectively.
+  The latter shows the inverse tradeoff: v2 may expand recent hidden history
+  that v1 would have skipped. This is not a uniform speedup.
+- <csr-id-7275209c1cc0a1a4d2a2cb73cbdd1c7404a9bbec/> reuse commit data in topological walks
+  `Topo` explores history, counts incoming edges and expands commits for output.
+  Each pass used to look up the same objects by id and read their parents again.
+  Keep one record per discovered commit instead. Index it by object id once;
+  store indices in the queues and in a shared pool of parent edges. Assemble
+  `Info` only when yielding it.
+  
+  An object lookup now supplies time and parents together. In a commit-graph,
+  read time, topological generation and walk priority together. Cache corrected
+  dates as 64-bit priorities when available; continue reporting the v1 level
+  in `Info::generation`. Use graph positions to load parents on demand. A first-parent walk need not touch a merge's other graph
+  edges unless the commit becomes hidden. If an edge is unreadable, discard
+  its incomplete parent list and continue from the object database. Settle
+  both pending queues without a generation cutoff: an unknown generation can
+  lead back to a commit that is still waiting in either queue. Metadata read
+  before the fallback stays cached.
+  
+  Without a graph, indegrees still require exploring the reachable history up
+  front. A range's separate hidden-frontier walk can still read objects also
+  needed by the sort. The compact indices and edge counts report an error if a
+  walk exceeds their representable range.
+  
+  Measured independently of corrected-date pruning, on a packed history of
+  50,009 commits (6,838 merges), the median full
+  `TopoOrder` walk went from 541 ms to 80 ms without a commit-graph, reducing
+  object reads from 371,257 to 50,009. With a graph it went from 28.5 ms to
+  7.0 ms and needed no object reads. For `.take(1000)` the corresponding times
+  were 315 ms to 78 ms and 0.504 ms to 0.204 ms. These are nine paired
+  `--release` runs on an Apple M4 Pro, checking every field of the results.
+  The count-only full graph walk's process footprint went from 6.4 to 7.6 MiB
+  with `sha1` alone and from 10.4 to 8.3 MiB with `sha256` enabled as well.
+- <csr-id-1911f2c18f3a191dde0d8fdee3f2156ebf5f5d45/> limit history walks by corrected commit date, like Git
+  A recent side branch that forked early can have much lower topological levels
+  than an old mainline. When a limited walk reaches their merge, ordering by
+  level can explore almost the entire mainline before yielding the side branch.
+  Git's generation-v2 corrected commit dates also respect ancestry, but keep
+  such walks close to the recent commits they started at.
+  
+  Use corrected dates for `Topo`, `merge_base::is_ancestor()`,
+  `ahead_behind_counts()` and redundant merge-base removal if every layer of
+  the commit-graph supplies them. Otherwise keep topological levels throughout
+  the chain. The initial paint walk of `merge_base()` already chose its order
+  this way. Retain the independent topological-level bounds for ancestry
+  queries, and stop as soon as the descendant's color reaches the ancestor.
+  
+  - In `Topo`, only the exploration and indegree queues change ordering.
+    The output queue still uses commit time or stack order, and
+    `Info::generation` remains the topological level. Read the public generation
+    and time with the parent IDs when preparing the output record rather than
+    growing each queued parent to store both measures.
+  - Uncached commits have infinite priority, ahead of their cached ancestors.
+    If a broken parent edge forces a switch to the object database mid-walk,
+    drain the frontier: finite keys already queued can no longer bound the
+    newly discovered ancestors. Reject malformed corrected dates and the
+    reserved infinite priority instead of using them as limits.
+  - An unusable generation in a cached record cannot prove that a paint side
+    is exhausted. Nor can its priority establish a lower bound when removing
+    redundant candidates; unlike a genuinely uncached candidate it may be
+    reachable through cached commits.
+  
+  On a synthetic 50,000-commit mainline with a recent 150-commit side branch
+  forking at `m500`, a release build of `Topo` visiting the first 100 commits
+  after their merge consults 160 distinct commits instead of 49,546. With a
+  v2 graph, an ahead/behind query between two merges of the side branch caches
+  79 commits instead of 49,502, and the criss-cross merge-base query caches 155
+  instead of 49,504. Complete `Topo` walks still visit all 50,157 reachable
+  commits and pay for the additional generation-data reads.
+  
+  The `tests@linux-x86` job runs Git 2.47.3 on i386. Its `git tag`
+  formats the commit date for a reflog message and rejects the fixtures'
+  year-2096 timestamp as too large for `time_t`. Create those same lightweight
+  tags with `git update-ref` so both fixtures retain their generation-v2
+  overflow offsets and can compare against Git on 32-bit runners.
+  
+  The eight corrected-date traversal and merge-base tests pass locally with
+  regenerated SHA-1 and SHA-256 fixtures.
+
+### Changed (BREAKING)
+
+- <csr-id-34be18fb54020f68cb1a31443c21c567b730036e/> require `Visit::should_visit_entry`
+  <!-- agent -->
+  Breadth-first and depth-first tree traversals ask `Visit` delegates
+  whether to visit an entry before tracking its path. A delegate can skip
+  an entry and its subtree by returning `false`. Implementors must supply
+  `should_visit_entry` and can return `true` to visit every entry.
+  
+  `gix rev list` uses the predicate to reject objects it has already seen
+  before assembling their paths. This keeps the first encountered path
+  and preserves interrupt handling. The remaining in-tree delegates
+  explicitly accept every entry in the pre-visit check.
+
+### New Features (BREAKING)
+
+- <csr-id-e2ba445ba8d6a7449389b5a6840acb9b66034c84/> report ancestry generations in walk results via `Info::ancestry_generation()`
+  <!-- agent-->
+  Callers should not have to reopen a commit-graph or repeat its generation
+  checks to rule out ancestry. Expose the graph-selected key on both `Info` types,
+  regardless of sorting, and retain it through attachment and detachment. The key
+  uses corrected dates on all-v2 graphs and eligible v1 levels otherwise; object
+  database reads and entries without a usable bound have no key.
+  
+  `generation()` still reports the stored v1 level, even when uncomputed or
+  capped. Use `is_commit_graph_backed()` when only the source matters, as in
+  `gitoxide-core` signature loading. The walkers keep their existing yield order
+  and propagate malformed corrected dates as errors.
+  
+  Plumbing `Info` literals now need an `ancestry_generation` field. `Info` no
+  longer implements `Ord` or `PartialOrd`: sort by an explicit property such as
+  `id` if a total order is needed, or compare ancestry keys from the same graph
+  when testing reachability.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 16 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 9 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3466 from GitoxideLabs/ahead-behind-perf ([`2332f04`](https://github.com/GitoxideLabs/gitoxide/commit/2332f04b9d2f419e7dee9e69fe253871d558f555))
+  - Stop when cached paint hides every visible tip ([`7214774`](https://github.com/GitoxideLabs/gitoxide/commit/7214774fdb164c4259b105a620ba56497c133068))
+  - Allow exact hidden walks despite skewed commit dates ([`a13edb1`](https://github.com/GitoxideLabs/gitoxide/commit/a13edb190395d44a20064ecf477a883b5badb1e4))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Require `Visit::should_visit_entry` ([`34be18f`](https://github.com/GitoxideLabs/gitoxide/commit/34be18fb54020f68cb1a31443c21c567b730036e))
+  - Report ancestry generations in walk results via `Info::ancestry_generation()` ([`e2ba445`](https://github.com/GitoxideLabs/gitoxide/commit/e2ba445ba8d6a7449389b5a6840acb9b66034c84))
+  - Defer older hidden branches with corrected dates in `commit::Simple` ([`2b1b43c`](https://github.com/GitoxideLabs/gitoxide/commit/2b1b43cdf7ff3124101cf7b33ed71576624b273a))
+  - Rebuild topological walks after graph fallback ([`05f4e8a`](https://github.com/GitoxideLabs/gitoxide/commit/05f4e8ac62bdf42e6a183720592550e1f166e1e1))
+  - Reuse commit data in topological walks ([`7275209`](https://github.com/GitoxideLabs/gitoxide/commit/7275209c1cc0a1a4d2a2cb73cbdd1c7404a9bbec))
+  - Limit history walks by corrected commit date, like Git ([`1911f2c`](https://github.com/GitoxideLabs/gitoxide/commit/1911f2c18f3a191dde0d8fdee3f2156ebf5f5d45))
+  - Merge pull request #3245 from GitoxideLabs/rust-1.100-alloc ([`82621c6`](https://github.com/GitoxideLabs/gitoxide/commit/82621c6fee3b2fb89c38e5af5859d2c5cd2cf4ac))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Cache commit metadata across hidden walks ([`f410d0c`](https://github.com/GitoxideLabs/gitoxide/commit/f410d0c6bfd52d9737229fe643cf1eddac021608))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.65.0 (2026-11-22)
 
 ### Bug Fixes
@@ -141,7 +397,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 16 commits contributed to the release.
+- 17 commits contributed to the release.
 - 31 days passed between releases.
 - 5 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 2 unique issues were worked on: [#3104](https://github.com/GitoxideLabs/gitoxide/issues/3104), [#3105](https://github.com/GitoxideLabs/gitoxide/issues/3105)
@@ -157,6 +413,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3105](https://github.com/GitoxideLabs/gitoxide/issues/3105)**
   - Exclude hidden tips and all hidden parents in topo walks ([`a8ef0a2`](https://github.com/GitoxideLabs/gitoxide/commit/a8ef0a2d31137714e9f0ff8cf376fadb09eaca01))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))
   - Merge pull request #3175 from MarkBlum-Shopify/gix-traverse-hidden-paint-stop ([`b2bcbcf`](https://github.com/GitoxideLabs/gitoxide/commit/b2bcbcf97cb979b1a2643cfa945a8fb11138e574))

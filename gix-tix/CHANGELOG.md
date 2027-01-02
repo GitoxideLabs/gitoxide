@@ -1,12 +1,2104 @@
 
 
+## 0.8.0 (2027-01-02)
+
+### Changed
+
+- <csr-id-701c70afcb1c0186301e6879c6a17dcffa0c3abe/> Use repository path accessors for Tix operations and shared state
+  Resolve mutation locks, undo worktrees, the PR cache and worktree moves
+  using the repository's opening directory, not a later process directory.
+  Use `ThreadSafeRepository::common_dir()` in the UI instead of reading
+  the field directly. Fixtures already provide absolute paths.
+  
+  Keep these adaptations and their tests together and separate from the
+  `gix-path` and `gix` API changes they consume.
+
+### New Features
+
+- <csr-id-387a97b553386ec56a650665932043ec35ec2f3b/> match a linked worktree path to its branch with `wt match`
+  Repurposing a checkout used to leave its directory named for the old
+  task. Reuse the sibling naming rule from `wt switch` and hand the
+  resulting path back to the shell so local work and the index stay in
+  place without recreating the checkout.
+  
+  Accept an optional new branch name. Use `git branch -m` to carry over
+  branch configuration and `git worktree move` to update the existing
+  registration. Reject occupied destinations up front and attempt to
+  restore the branch name if the move fails before the directory moves.
+- <csr-id-49e3391afaebb6a3153b201266c7a489b99056ed/> list both travel modes in the command menu
+  The history shortcuts exposed both worktree policies, yet searching
+  for `travel` in the command menu returned no results. Add separate
+  entries for carrying local changes (`@`) and stashing at the departure
+  commit (`2`) so the choice is clear before executing either action.
+  
+  Use the existing travel actions and availability checks. Display their
+  single-key bindings alongside the existing prefix sequences.
+- <csr-id-e6e95496bd413899aa97eb7f23035719c47783ca/> expose commit deletion on the CLI
+  Agents need to remove temporary commits they added while reviewing a
+  stack. Let `tix delete` resolve a Git revision or Tix change ID and use
+  the same replay, ref updates, and checkout protections as the terminal
+  delete action.
+  
+  A checked-out review leaf can also be cancelled directly, restoring
+  its departure checkout. Before releasing the review resources, check
+  that the selected commit is the current root and has no descendants.
+- <csr-id-65f1eaecf77f2a197acb9813ba1c9b6ddc9e2a6e/> expose review start and finish on the CLI
+  Reviewing a stack previously required the terminal UI even when an agent
+  already knew which commits to use. Let scripts open the cumulative
+  changes in the worktree and finish the review through the same rewrite,
+  checkout, approval, and undo operations.
+  
+  Print both full IDs so callers can keep using the review's change ID
+  across rewrites. Report the prepared commit when checkout is blocked,
+  and allow an explicit return checkout when the saved one is unavailable.
+- <csr-id-43778a28c780c22b92bc46036bd16a4e317196cf/> tint hidden bases with available updates
+  The behind count is easy to miss when its base has the same dim style
+  as other hidden rows. Use a faint red background when an update is
+  available, including on the selected row. Derive the tint and a readable
+  foreground from the terminal palette and emphasize the count in bold.
+- <csr-id-67cb6d1c63be29d5dd4810c11828ea727fa75f86/> erase commits while preserving descendant trees
+  Dropping a commit boundary can be useful even when the later snapshots
+  are already correct. Deleting an ancestor replays descendant changes,
+  which can change the checked-out tree, conflict, or leave replay pending
+  on other branches.
+  
+  Add `Actions > Erase` to bypass the selected commit while retaining
+  ordinary descendant trees and their existing replay status. Pending merges
+  keep their recorded replay source and follow their new parent destinations.
+  Rebuild ready AutoMerges from their updated subscriptions. Pending
+  AutoMerges retain their snapshots and resolve rewritten inputs for later
+  replay.
+  
+  Reuse the removal transaction for ref updates, checkout, and undo.
+- <csr-id-1f8ecded109be25567d833b35ee4b570e9090dd5/> prefer staged changes when stashing manually
+  A user who has staged part of their work may want to set just that
+  part aside and keep working on the rest. Match the default commit
+  selection for the CLI and TUI stash actions.
+  
+  Use Git's staged-only save when the index differs from `HEAD` and
+  include tracked and untracked changes when the index is clean.
+  Travel saves the complete departure state for checkout and rollback.
+  Report the Git stash ID when a failed staged removal leaves a
+  recovery entry in the ordinary stash stack.
+- <csr-id-b482f619289290ab4ebfe7ed3c25177fa1ce696e/> overlay a large Kitty pin on pinned commits
+  A pushpin next to several branch labels can look like it belongs to
+  one of the branches. At terminal cell sizes, a miniature pin drawn
+  inside the node is also hard to see.
+  
+  Place a separate two-column RGBA pushpin above the node with its tip
+  over the commit disc. Share the image across pins of the same size and
+  brightness and reuse the original graph tiles when pins move or are
+  removed. Use the existing placement cache and cleanup for both layers.
+  
+  The renderer gets the pin state from the row's decorations without
+  adding per-commit storage. Text history keeps the pushpin character,
+  and symbolic pins on visible refs keep their exact label.
+- <csr-id-decb1fb9d053d3ba0d61e63368a8f6057f16b2dd/> show aggregate structural diff line counts
+  The structural overview showed per-file diffstats and directory totals
+  on hover, so judging the size of the full comparison required adding
+  up its entries. Put totals beside the changed-files heading in the same
+  style as the individual diffstats.
+  
+  Use the visible file tree to count additions, deletions, and paths without
+  line counts, so the totals follow live filters in both views.
+- <csr-id-5accfd9660083ffbe15ac9d91c66aefa6a3273ce/> select change pane roots and open whole diffs
+  Reviewers could open one path from a changes pane or switch back to
+  history to open a commit diff. The worktree pane had no way to review
+  its staged and unstaged changes together.
+  
+  Select the title when focus enters a change list and let navigation
+  move between history, the title, and its paths. Open full patch and
+  structural comparisons from the titles, retaining path diff behavior
+  for file rows. Expand untracked directories for the whole worktree
+  review and give staged and unstaged versions separate sections and
+  jump targets.
+- <csr-id-0e33b7d505beaadf028417fc6aadb7cf6f6b8b90/> support Python structural diffs
+  Reviewing Python changes in Tix previously showed file headers without
+  an outline. Parse `.py` and `.pyi` with Tree-sitter so reviewers can see
+  class and function signatures, decorators, and simple named bindings.
+  
+  Reuse the existing structural comparison, keeping function bodies and
+  assigned values hidden. Apply the production filter to conventional
+  Python test filenames and exercise the view through `Shift+Enter`.
+  Keep the generated lockfile with its manifest so locked builds work.
+- <csr-id-ec7019a83161ecc87a7be58798bd120c109e0619/> hide modifications in structural diffs
+  Reviewers looking for declarations or paths that were introduced, removed,
+  or renamed had to read through body, signature, and metadata edits to find
+  them. Add `v m` to filter those edits from the structural review.
+  
+  Keep modified files that contain declaration additions, removals, or renames,
+  and use their enclosing declarations as context. Rebuild the file trees and
+  jump targets from the filtered outline and retain the setting between views.
+- <csr-id-156654a80cfe08a543bc411acf999c3ab6d9916d/> soften structural diff colors and emphasize names
+  Strong fills drew attention away from the outline text. Restore the
+  softer theme-relative tints on declaration rows and changed words,
+  keeping word changes more distinct than their surrounding row.
+  
+  Give declaration names and language keywords bold weight. Apply that
+  weight in ANSI fallback and plain mode as well, where declaration rows
+  keep their existing foregrounds and plain mode keeps its change markers.
+  Exercise contrast and token emphasis across the supported palettes.
+- <csr-id-abe3ca07270afbf62e0cfc519868b8d2800095b0/> group structural diff shortcuts under prefixes
+  The structural diff footer listed every setting and movement key, so
+  hints could be cut off when the file panel was open. Use a single status
+  bar with the row position, prefix labels, and a back shortcut, matching
+  the compact layout of history.
+  
+  Put live presentation settings under `v` and navigation help under `?`.
+  Reuse history's highlighted shortcut glyphs and wrapping popouts. Keep
+  View open for consecutive toggles and retain direct `Tab` access to the
+  file tree. Cover the prefix layout and settings persistence with renderer
+  and terminal tests.
+- <csr-id-d38ed315e04110c2f6677f0ce7de424f9f104076/> toggle stronger structural diff colors
+  Use stronger theme tints to make added, removed, and modified declarations easy to spot. Color mode styles raw word fragments and omits structural line markers and word delimiters. Plain mode uses the markers to preserve those distinctions.
+  
+  Use v to toggle color and retain the choice across views. NO_COLOR starts plain, and an explicit opt-in applies to structural diff draws. Keep named foreground colors as a fallback when terminal theme replies are unavailable.
+  
+  Verify the marker transition, restored plain text, color contrast, and the native toggle starting from NO_COLOR. The full gix-tix test suite and strict Clippy pass with sha1, sha256, and http-client-curl enabled.
+- <csr-id-f220e25bef8709f663b030529a0e98b2d6b1e13e/> focus Rust signatures on changed parameters
+  Use compact signatures in structural review. Long parameter lists can obscure a small edit. Collapse unchanged argument runs in paired Rust functions and methods and retain changed arguments, return types, and where clauses.
+  
+  The structural view regression covers a renamed function with one unchanged parameter and a changed parameter and return type.
+- <csr-id-888873cfb0910eb8317e91f89859d9be1f32cca1/> offer compact structural signatures and plain word fragments
+  Structural review can focus on a changed function by collapsing runs of
+  unchanged Rust parameters. Align complete parsed arguments so nested
+  commas, receiver edits, and reordering retain their meaning. Keep return
+  and where clauses, attribute redaction, and added or deleted declarations
+  intact.
+  
+  Add internal render settings for compact signatures and word fragments
+  without delimiters. Tix can use terminal color to emphasize the original
+  fragments directly, while the default rendering retains its format.
+  
+  Outline regressions exercise nested commas, receiver edits, reordered
+  arguments, and unadorned word fragments.
+- <csr-id-e73a6f5f5b5d3cce7df52f7b0891cbba8c39b93f/> draw compact file trees with Kitty graphics
+  Deep path trees used four columns at each level, taking space away from filenames and their line counts. When the terminal has confirmed Kitty graphics support, reserve one cell per level and reuse the commit graph backend to draw thin connector tiles in the overview and sidebar.
+  
+  Tag only visible connector cells. Use the rendered tree layout for directory hover and filename clicks, including when the overview is panned. Terminals without confirmed graphics use the text tree.
+  
+  Exercise both layouts, clipped graphical connectors, click targets and native Kitty placements. The Tix suite and strict Clippy pass with sha1, sha256, and http-client-curl enabled.
+- <csr-id-4f5de0a8a5d2382ea975ec213f1f34d439882c46/> show line diffstats in structural file trees
+  Structural changes can hide substantial body edits. Show raw text insertions and deletions alongside each filename in the overview and sidebar, and display directory totals in the footer on hover. Count only the visible descendants and report entries without line counts separately.
+  
+  Reuse the line-count pipeline without text conversion, which keeps the statistics comparable with the normal patch summary. Cache them during preparation and rebuild the directory totals from detached data when filtering. Keep filename click regions independent of the counts.
+  
+  Compare fixture counts with Git and verify directory totals before and after filtering, sidebar hit testing, and native hover events.
+- <csr-id-6393f418bc308cd60cc18ffd68d514c2df781e95/> start structural diffs with zero context
+  Open structural review with zero unchanged siblings around changes so readers can focus on modified declarations immediately. Pressing c adds one sibling of context, and the choice persists across views in the same invocation.
+  
+  Exercise the app default in the structural rendering and native terminal regressions. The full gix-tix suite and strict Clippy pass with sha1, sha256, and http-client-curl enabled.
+- <csr-id-6e40d1788b5ba8d8a75dc81867df5ebffde07bd4/> toggle a structural diff file-tree panel
+  The continuous structural diff's overview scrolled away while reading file
+  changes. Add `Tab` to reopen that tree in a panel on the left without moving
+  the main diff vertically; another press hides it and restores the full width.
+  The panel starts hidden in each view and reserves a third of the width, capped
+  at 48 columns. Ignore repeated, released, or modified Tab events.
+  
+  Highlight every file section visible on the right, including the file named
+  by its frozen header. Automatically bring the current file into view and let
+  wheel input over the panel scroll the tree independently. Clicking a filename
+  uses its existing jump target and clears diff panning. Adjust main scrolling
+  and hit testing to the narrower viewport, and use compact setting labels there.
+  
+  Reuse cached tree rows and index file targets for bounded viewport rendering
+  and lookup. Context, word, declaration-rename, and production toggles refresh
+  panel rows and targets without retaining repositories, reading sources,
+  reparsing inputs, or copying source text.
+  
+  Cover visibility and input guards, simultaneous file highlighting, mouse
+  coordinates, independent scrolling, follow behavior, live filtering, and narrow
+  layouts. A native terminal regression opens the panel after scrolling, jumps
+  through it, hides it, and verifies terminal restoration. All 1,056 library tests,
+  17 native terminal tests, and other `gix-tix` test targets pass with
+  `sha1,sha256,http-client-curl`, along with strict Clippy, formatting, and
+  whitespace checks.
+- <csr-id-31c1d19db9d942576421d1a3de9e4509fa303910/> toggle structural diff context
+  Structural review always showed one unchanged sibling around a change, leaving
+  readers unable to remove that context when focusing on the modifications.
+  Add `c` to toggle between zero and one at every nesting depth. Preserve the
+  existing default of one, show the active value in the footer, and retain the
+  setting when opening another structural view in the same invocation.
+  
+  Use the existing cached-outline renderer and shared options. Reuse the context
+  vector and refresh display rows, frozen headers, and file-tree click targets
+  without source reads or parsing. Only unmodified key presses toggle context;
+  repeats, releases, and modified keys leave it unchanged.
+  
+  Cover removal and restoration of unchanged declarations, persistence, footer
+  display, input guards, and mouse/header correctness after toggles. Extend the
+  native terminal test to verify the shortcut and persistence when reopening.
+  All 1,053 library tests, 16 native terminal tests, and other `gix-tix` test
+  targets pass with `sha1,sha256,http-client-curl`, along with strict Clippy,
+  formatting, and whitespace checks.
+- <csr-id-16772620f8fa6fa97826f8fa273b3598ca17811b/> navigate built-in diffs with the mouse
+  The continuous structural view enabled mouse capture but ignored mouse input,
+  so readers could neither scroll naturally nor use its file tree to navigate a
+  large review. Handle wheel input in the shared built-in diff loop and let a
+  left-button press on a structural file-tree filename jump to its patch header.
+  
+  Cache file-tree row, display-column range, and destination while rendering the
+  detached data. Refresh targets with `p`, `r`, and `w`, account for viewport and
+  horizontal offsets, and reset horizontal panning on a jump. Directories, blank
+  space, modified clicks, drags, and releases do not activate file links. Ignore
+  mouse events while unfocused and scrolling outside the diff, including the
+  worktree picker. Reuse the existing wheel actions for both built-in modes.
+  
+  Allow even a short final file to be aligned at the viewport top while retaining
+  the existing final-page behavior of `End` and `G`. Navigation requires no Git
+  object reads, source parsing, or additional copies of source text.
+  
+  Regression coverage checks live settings, file destinations, panning, viewport
+  bounds, scrolling beyond 65,535 rows, and real terminal click/wheel handling and
+  restoration. All 1,052 library tests and 16 native terminal tests pass, along
+  with the other `gix-tix` test targets and strict Clippy using
+  `sha1,sha256,http-client-curl`. Formatting and whitespace checks pass.
+- <csr-id-5c56fe8bef21ed74d75b435993b173543c8e2ee7/> pin file headers while scrolling built-in diffs
+  Long structural and patch diffs previously scrolled their file names out of
+  view, leaving readers to scroll back to identify the current changes. Keep
+  each file header in normal flow until it passes the viewport top, then freeze
+  it above the content until the next file reaches the top. Leave the overview
+  unpinned and retain the existing header colors and horizontal panning.
+  
+  Cache file boundaries alongside detached display rows and refresh them when
+  structural settings change. Patch boundaries come from prepared files rather
+  than interpreting hunk contents; deleted files retain their old filename.
+  Account for the frozen row in paging and end offsets so every change remains
+  reachable. A single-row content viewport prioritizes the changes themselves.
+  The configured pager receives the same bytes as before.
+  
+  Validate header transitions, live structural settings, theme backgrounds,
+  added/deleted/renamed patch names, panning, viewport sizes, commit aggregation,
+  and unchanged pager output. The full `gix-tix` test suite and strict Clippy pass
+  with `sha1,sha256,http-client-curl`; formatting and whitespace checks pass.
+- <csr-id-2512f79463551ffe1d24eb9d4bfe5ecf692d8906/> toggle production-only structural review
+  Reviewing production changes should not require scrolling past tests,
+  benchmarks, examples, and fixtures or their file-tree entries. Use `p` in
+  the built-in structural view to toggle production-only review, initially
+  disabled, and retain the setting for later views in the same invocation.
+  
+  Filter conventional development directories and Rust test-helper filenames,
+  then use the cached structural outlines to remove inline test declarations
+  and files changed only by tests. Rebuild the file count and tree from visible
+  files, prune empty directories, and omit all hidden per-file sections.
+  An entirely filtered comparison says `No production file changes.`
+  
+  Keep documentation and unclassified files visible. Preserve production
+  mode changes and renames, including moves across the production boundary;
+  copies into non-production paths remain hidden. Keep declaration rename
+  and word settings independent, and expose the production setting in the
+  footer. Ignore repeated, released, and modified setting keys.
+  
+  Redraw detached cached outlines without source reads, parsing, terminal
+  queries, or additional source copies. Navigation clamps to the filtered
+  row count. Document conventional-path classification and opaque-input
+  limits in the behavioral specification.
+  
+  All 1,048 library tests, binary/diagnostics tests, and 15 native terminal
+  tests pass with `sha1,sha256,http-client-curl`; the ignored PTY child entry
+  point is intentional. Strict all-target Clippy, Rust formatting, fixture
+  syntax, and `git diff --check` pass. Regressions cover thirteen files
+  reduced to five, erased screen cells, empty views, production metadata,
+  live/reopened settings, and terminal restoration.
+  
+  On Windows the native test suites saw eleven changes instead of
+  thirteen because Git ignored the fixture's `chmod` calls. Stage both
+  mode changes explicitly so the tests still distinguish production and
+  test-only mode changes. Match the fixture's shebang with an executable
+  script for the housekeeping job.
+  
+  Verified both generated mode changes with `core.filemode=false` in a
+  disposable repository.
+- <csr-id-d017c6b24c1d6d4d533e3d22dd2db57ed424ecc8/> filter non-production structural declarations
+  Structural review needs a production-only view without test declarations,
+  context, or parent modules marked modified solely by test edits.
+  Filtering rendered rows would retain those false parent changes and could
+  not tell callers which files still have production changes.
+  
+  Add `Options::production_only`, and classify Rust test/benchmark attributes
+  and scopes disabled with `test` set to false while parsing. Evaluate nested
+  `all`, `any`, and `not` conservatively: unknown platform and feature terms
+  keep any declaration that might be enabled in production. Include inner
+  attributes and qualified test attributes.
+  
+  Exclude classified declarations before alignment, rename matching, context,
+  and whole-declaration rendering. Compare containers containing tests through
+  raw source ranges outside their bodies and their included children. This
+  keeps hidden production expressions and attribute values in comparison.
+  Retain full hidden-content comparison for other declarations. Store flags
+  and body ranges alongside the existing outlines without copying source text
+  or reparsing on redraw. Outline tuple fields individually, using their
+  filtered positions, so test fields disappear without hiding production fields.
+  
+  Provide outline queries so the Tix file tree can decide visibility
+  without allocating a second rendered diff.
+  
+  Outline regressions cover nested and whole-file test changes,
+  inner attributes, production body/signature/attribute changes, tuple fields,
+  cached redraws, and conservative conditional configuration.
+- <csr-id-e7c567bc8f4410aecf0588efd8f770932e628577/> color structural diffs with the terminal theme
+  The continuous structural view needs the visual cues of `delta` to make
+  declarations and changed words easy to scan. Fixed background shades are
+  unreadable with some terminal themes, so derive diff colors from the
+  terminal's foreground, background, and ANSI palette instead.
+  
+  Reuse the Kitty OSC 21 palette query and OSC 4 fallback before graphics
+  detection, within the existing startup budget. Text-only views receive
+  the same palette. Cache colors once, preserve transparent context rows,
+  and use named ANSI colors when default-color replies are unavailable.
+  
+  Add subtle red/green row backgrounds, stronger changed-word backgrounds,
+  colored file statuses and header bands, and lexical syntax colors for
+  Rust declarations, TOML keys, and Markdown headings. Adjust foregrounds
+  to retain at least 4.5:1 contrast against each sampled background.
+  Fill changed rows through the viewport's right edge and preserve word
+  emphasis over syntax styles.
+  
+  Color only visible rows using borrowed display text, retaining no syntax
+  token strings and preserving Unicode graphemes. Scrolling and live
+  rename/word toggles make no terminal queries or source reads. Document
+  startup sampling and fallbacks in the behavioral specification.
+- <csr-id-41dccd8ee2b733ca0f928ab189ceb03c44b1f40b/> review structural diffs in a continuous TUI view
+  Reviewing a stack needs a way to see which files and declarations changed,
+  then read all changes without leaving Tix or launching a tool per file.
+  `Shift+Enter` opens a built-in structural view for the selected commit or
+  branch comparison, or the selected path when a changes pane has focus.
+  
+  Start with a directory tree of changed files, then show every file's
+  `diff --git`, rename/mode, `---`, and `+++` headers and structural outline
+  in one continuous view. Reuse the existing diff navigation and add
+  `g`/`G` and `Home`/`End` to reach either end. Draw only the visible page so
+  scrolling also works past 65,535 rows.
+  
+  Keep the Tree-sitter grammars and outline engine inside `gix-tix` so the
+  review view owns parsing Rust declarations, TOML keys, and Markdown
+  headings. Adapt the engine from the `structural-diff` worktree and retain
+  its parser and rendering regression tests. Bodies, values, and prose participate in
+  comparison while their contents remain hidden. `r` toggles declaration
+  rename matching and `w` toggles word changes; both start enabled and
+  persist across views. Redraw cached outlines without reparsing or reading
+  objects, and always enable file rename detection for tree comparisons.
+  Keep empty, mode-only, unsupported, binary, and malformed files in the
+  view with their headers and an explicit outline status.
+  
+  Prepare resources with a fresh bounded repository and preserve the active
+  merge parent, branch base, staged blobs, and unstaged/untracked contents.
+  Drop idle navigation and line-count repositories before waiting in a diff
+  view. Share parsed source text and retain detached display data only.
+  
+  Keep plain `Enter` patch, external-driver, and trusted pager behavior.
+  Prevent worktree
+  roots from overriding a staged blob or a missing diff side. Update the
+  behavioral specification and retain inspection during selections and
+  conflict resolution without accepting edits.
+- <csr-id-ce08caec82336df90c6c0453dcf7572c809ba1de/> highlight commits without tree changes
+  Empty commits look like ordinary changes in history, making it hard to
+  spot intentional empty commits or patches that became empty during a rebase.
+  
+  Show a bold yellow `[empty]` before the title when the commit's tree
+  matches its first parent's tree. Compare roots with the empty tree and
+  pending replays with their retained display parent, matching the default
+  tree diff. Keep the badge in compact and full-actor views, `tix show`,
+  and rebase-todo annotations.
+  
+  Cache the flag with existing commit metadata. Read only commit headers
+  and compare tree IDs, without tree or blob walks or additional lookup maps.
+  Do not infer emptiness when a shallow parent is absent.
+  
+  Validate against Git for empty and nonempty roots, ordinary commits,
+  first-parent merges, mode-only changes, and pending replays, including
+  SHA-1 and SHA-256 repositories. Cover lazy metadata, cache survival during
+  lane computation, shallow history, and badge rendering. The Tix test suite,
+  strict Clippy, and formatting checks pass.
+- <csr-id-7deccddfa1711dbe2846ba51df31951fb482b45c/> store lane children contiguously
+  The Linux lane graph retained a separate child vector for each of its 1.35
+  million displayed commits. Most vectors contained one child, so their headers
+  and allocation capacities cost much more than the edges themselves.
+  
+  Store child offsets and indices in contiguous arrays, like the parent
+  adjacency. Use the offsets as insertion cursors while transposing the parent
+  edges, then restore their starts without allocating a second cursor table.
+  Preserve neighbor order, direct slice access, and the existing `usize` limits.
+  Keep the parent lookup path intact.
+  
+  The paired Linux probe reduced child storage from 72.84 to 21.47 MiB and total
+  retained heap from 748.71 to 697.34 MiB. Repeated neighbor-query checks preserved
+  both checksums and showed no slowdown. Regression coverage includes fanout,
+  merges, empty graphs, and unknown indices. All 1,039 target tests passed with
+  one ignored; Clippy with denied warnings and the workspace format check passed.
+- <csr-id-7ec9e7e231e5e0964fb63a50989f4c10e1cb6f68/> avoid temporary history and lane allocations
+  The Linux history still produced high startup memory peaks after the retained
+  caches became smaller. Hidden-branch analysis built whole-history collections
+  even without hidden rows, and lane construction kept sorting scratch alive
+  while rebuilding position indexes.
+  
+  Skip hidden-target analysis when its outputs must be empty, reuse the reachable
+  scope when no tips are hidden, and release sorting scratch before constructing
+  lanes. Visual counts use the already-built parent-index adjacency instead of a
+  second ID lookup table. Direct row lookup and existing ordering stay intact.
+  
+  Regression coverage preserves hidden-state clearing and empty/merged scope
+  behavior. All 1,028 library tests passed with a fresh isolated fixture cache;
+  Clippy for all targets passed with warnings denied.
+- <csr-id-f219ad6cb3373e618d94c6389881d59817c20eb0/> reduce retained history memory with indexed caches
+  Loading Linux's full history retained more than a GiB of Rust allocations:
+  five large ID membership sets accounted for 340 MiB, and display ordering
+  duplicated IDs already present in the row cache. This put substantial memory
+  pressure on an otherwise read-only Tix invocation.
+  
+  Store editable scope and completed metadata inspection in existing graph-node
+  flags. Use index-addressed bitmaps for descendant and ref-tree membership,
+  retaining sparse ID fallbacks for commits that have no cached node or row.
+  Preserve membership through cache growth and reset it when its index domain
+  changes.
+  
+  Keep display rows in first-insertion order and remove the separate ID-order
+  vector. The ID lookup retains both a direct shared row reference and its stable
+  cache position, preserving fast point lookups while allowing direct ordered
+  projection. `cached_row()` borrows IDs to preserve the original point-lookup
+  cost. The display cache keeps its own positions while background workers
+  own or extend the topology graph, avoiding shared-dictionary copies or locks.
+  Visible row references remain directly available to navigation and drawing.
+  No compressed storage is introduced.
+- <csr-id-0f7db8607aa58f278cc62c3360508120f2550d84/> navigate the worktree picker with `Ctrl-n` and `Ctrl-p`
+  The worktree picker should support the familiar Control-key navigation that
+  Byron uses when selecting worktrees. Previously, `tix wt` recognized `j`/`k`
+  and arrow keys in the normal list, while `Ctrl-n`/`Ctrl-p` only worked after
+  opening fuzzy search.
+  
+  Accept `Ctrl-n` to move down and `Ctrl-p` to move up through the existing
+  selection path, retaining boundary clamping, key repeat, and history previews.
+  Document the bindings in the specification and extend the existing key-handler
+  regression to cover movement, list bounds, uppercase keys, repeats, releases,
+  and unmodified keys.
+- <csr-id-f2a453177880ce6bad818de365c647f4179c414c/> query stored tree check-result messages
+  Passing-check results now carry QA coverage and timing details, but those
+  messages were only available in the interactive commit view. Scripts and
+  terminal users need to inspect the recorded result without opening the TUI
+  or accidentally toggling the mark through the enrichment command.
+  
+  Add `tix enrich tree checks-pass --show [--revision REVSPEC]`, also exposed
+  through the shared `gix tix` command platform. Resolve the existing target
+  syntax and read its exact tree enrichment. Print the stored message bytes
+  to stdout, including the emoji and body, without adding a newline or
+  applying the TUI's display formatting. A plain passing mark succeeds with
+  empty output; an unmarked tree fails with a diagnostic and no stdout.
+  
+  Make queries mutually exclusive with replacement messages and `--clear`.
+  Return before any enrichment update or undo recording, and synchronize
+  `spec.md`. Regression coverage uses a prepared read-only fixture to check
+  message preservation, revisions and change IDs, shared-tree results, empty
+  marks, absent results, and unchanged repository state.
+- <csr-id-39393591a3837f3f15da527e8eeac85c8cb34800/> attach messages to tree check results
+  QA callers need to distinguish fast checks from thorough runs without accumulating
+  separate flags for the same tree. Keep one optional result, with its message and
+  check mark updated and undone together in the worktree-local tree note.
+  
+  `tix enrich tree checks-pass` toggles the result. A positional message replaces
+  it, `""` explicitly sets a plain mark, and `--clear` removes the result and its
+  message. Targets move to `--revision` so arbitrary message text remains
+  unambiguous. Repeating an identical result leaves the notes and undo history alone.
+  
+  Show the result's title after the selected enrichment note in black on green,
+  and its body before the commit message. Use a leading Unicode emoji grapheme
+  as the gutter marker without changing the stored message or column alignment.
+  Preserve modifiers, flags, keycaps and joined emoji, using Unicode 17 data.
+  
+  Validate storage, duplicate keys, CLI parsing, undo/redo, rendering and emoji
+  classification. All 1,003 Tix tests, formatting and all-target Clippy passed.
+- <csr-id-5c8dee9d0cdd7d991b366232eae00179fc26fa39/> show and pin open GitHub pull requests
+  Reviewing incoming work in the ref-tree should not require checking out each
+  GitHub PR or keeping every contributor's branches in the regular fetch setup.
+  Offer an initially disabled **PRs** overlay under View (`v Shift-P`), with
+  explicit refresh (`v r`) and labels containing PR numbers, draft state, and
+  sanitized titles.
+  
+  Use authenticated `gh` GraphQL pagination for metadata and a native Git atomic
+  fetch for the open PR heads. Keep the versioned JSON snapshot in the common
+  Git directory and the heads under `refs/tix/github/`, shared across worktrees
+  and excluded from ordinary history. Preserve the last successful overlay on
+  refresh errors and reject heads that change between enumeration and fetch.
+  
+  Pinning prepares the local branch and tracking configuration used for PR work,
+  then creates an ordinary symbolic Tix pin without changing `HEAD` or files.
+  Preserve existing local commits and configuration, avoid branch-name collisions,
+  and verify both fetch and push destinations before reusing a remote or branch.
+  Writable forks use a named remote or GitHub URL; read-only and deleted forks
+  track the base PR ref. Keep prepared branches when PRs close or pins are undone.
+  
+  Push renamed branches to their configured upstream, using the fetched PR head
+  as an explicit force-with-lease expectation. Reject pushes to read-only PR refs.
+  Document the controls, cache lifecycle, and pin behavior in `README.md` and
+  `spec.md`, with isolated fetch, pin, push, pagination, and ref-tree regressions.
+  
+  Windows native CI opens the main repository using its canonical short path
+  and the linked worktree using a long path. Compare canonical existing cache
+  files to assert shared physical ownership without requiring identical
+  lexical directory spellings. The batch-fetch/cache regression passes locally
+  with SHA-1/SHA-256 and locked dependencies.
+- <csr-id-3d0408d52b590906b786e4a60bc34446c761be84/> pin fetched refs that descend from visible history
+  Fetching in the TUI refreshed reference labels without retaining new remote
+  tips as view roots, so fetched history could remain invisible. Capture the
+  starting history rows, including displayed base rows, and symbolically pin
+  refs created or moved by the fetch when their ancestry intersects that view.
+  
+  Use the fetch outcome's actual destination refs, including custom refspecs
+  and commit tags, and traverse every merge parent. Reuse existing symbolic
+  pins while preserving direct pins. Leave unchanged and rejected refs,
+  non-commit tags, and refs connected only through hidden ancestry unpinned;
+  an up-to-date fetch must not restore an intentionally removed pin.
+  
+  Add isolated fetch regression coverage for new, fast-forwarded, and forced
+  refs, second-parent ancestry, annotated and blob tags, pin reuse, and fetches
+  that receive no pack. Keep the TUI specification in sync.
+- <csr-id-0b5718e3144aa8c494d4fcee0aaccc2e28084bbe/> associate symbolic pin markers with reference labels
+  Pins previously appeared once beside a commit's hash, so several references
+  at the same commit gave no indication of which one a symbolic pin followed.
+  The ref-tree omitted ordinary pin associations altogether.
+  
+  Preserve each ordinary symbolic pin's exact target label in detached display
+  data and prefix that label with the standard Unicode pushpin (`📌`) in history
+  and the ref-tree. Keep the label's text style and checkout or hero marker,
+  and collapse duplicate pins of one reference. Symbolic aliases remain
+  independent from their referents, and foreign worktree HEAD pins follow their
+  labels through external commits and attachment.
+  
+  The monochrome BLACK PUSHPIN glyph was unavailable in the user's terminal
+  font, so use the previously working standard pushpin instead. Ref-tree label
+  widths, scrolling, clipping, and mouse hits account for its two display
+  columns. Omit partially clipped glyphs to avoid corrupting adjacent text.
+  
+  Direct pins and pins whose labels are hidden or unavailable retain a single
+  commit resource marker in the default text color. ASCII ref-tree output uses
+  `[pin]`. Keep internal names hidden, preserve the HEAD pin's star-only behavior
+  and protected active review-return pins, and update `spec.md` accordingly.
+- <csr-id-dba0cb320fd559b0fd41234064ee42ad5f23b290/> choose Alt-click endpoints by the visible line midpoint
+  Alt-click previously selected whichever endpoint was closest in full
+  displayed row distance, with ties favoring the successor. When scrolling
+  hid an endpoint, most of the visible route could therefore select the same
+  commit even though the pointer was near the opposite end of the screen.
+  
+  Split each route's visible screen-space row span at its midpoint in both
+  history and the ref-tree. The successor half selects the successor; the
+  other half, including an exact midpoint tie, selects the predecessor.
+  Clip endpoint positions to the viewport before comparing distances, using
+  half-cell units to preserve marker centers and viewport edges without
+  rounding. History retains its fallback to the other eligible endpoint.
+  
+  Keep route hit testing, hover previews, node/text click priority, and
+  compressed-summary selection on their existing paths. Update `spec.md`
+  and add text and graphics regressions for full, top-clipped, bottom-clipped,
+  both-clipped, and one-row spans in both graph views.
+- <csr-id-6b1a43708a6ea7929165d6f739a641320e953657/> adapt graphical colors to the terminal theme
+  Graph routes and graphical markers used fixed RGB palettes, so their colors
+  could disagree with text or lose contrast in a light terminal theme. Query the
+  sixteen ANSI slots at startup and resolve both routes and styled markers through
+  those colors, reserving bright cyan for previews and using the default foreground
+  for the neutral route.
+  
+  Prefer Kitty OSC 21 with an OSC 4 fallback within the existing 100 ms color-query
+  budget. Keep the existing colors when a complete palette is unavailable. Preserve
+  partial ANSI reply state and filter delayed replies before command handling,
+  without changing ordinary Escape-key shortcuts. No queries run while drawing or
+  scrolling; cached graphics retain their startup colors.
+  
+  Replace literal orange indicators with theme yellow, derive secondary backgrounds
+  from the terminal background, and let Markdown code inherit its surrounding
+  colors. Progress uses reverse video so it also follows light and dark themes.
+  
+  Keep the direct Unix `rustix` dependency and its generated `Cargo.lock` entry together:
+  Cargo rejects either half of that dependency change when building with `--locked`.
+- <csr-id-97ed6e8fb5772136bc4e3e45743e9bf2a664bbde/> align and style command palette columns
+  Command shortcuts previously followed each action label, leaving their positions
+  ragged even when the palette had room for a shared column. Measure the available
+  catalog in display cells and render groups, labels, and shortcut sequences in
+  separate columns, keeping their positions stable while filtering and scrolling.
+  
+  Use bold cyan for numbers and shortcut keys, dim secondary metadata, and give
+  the selected row uniform bold reverse video. In narrow menus, hide groups and
+  clip labels before omitting shortcuts. Keep Unicode clipping and the AutoMerge
+  input picker on the shared menu renderer.
+  
+  Cover alignment, filtering, narrow widths, Unicode labels, and selection contrast
+  with rendered-buffer regression tests, and update `gix-tix/spec.md`.
+- <csr-id-0487c023e86889c24d9e4ac512e1c7264dff22c5/> position selected rows with Vim viewport commands
+  Moving a selected commit or path to a useful screen position previously needed
+  manual panning. Add `zz`, `zt`, and `zb` to place that row at the viewport center,
+  top, or bottom without changing the selection or horizontal scroll. Reuse the
+  existing scroll limits, choosing the nearest valid placement at content edges.
+  
+  Use displayed rows in history, compressed summaries, ref-tree rails, and focused
+  changes panes, including separator rows. Apply each request once after drawing
+  has established the final pane bounds, so closing prefix help does not skew the
+  placement. Cancel requests superseded by navigation or focus changes. Preserve
+  compressed summaries and count anchors; fullscreen messages have no selected
+  text row and do not offer these commands.
+  
+  Expose a `z position` footer group with the existing tap and hold behavior, add
+  the commands to `?` help and the searchable `p` menu, and support the `z ` query
+  scope. Completing `zz` must not rearm a hold, and repeated completing keys must
+  not acquire their ordinary meanings after the menu closes. Keep viewport
+  commands read-only during tree selection and paused rebase inspection.
+  
+  Cover positioning with real rendered bounds, compressed rows, change separators,
+  edge clamping, one-shot lifecycle, menu discovery, key sequences, and overlapping
+  key repeats/releases. Update the specification and README.
+  
+  Validation includes the `gix-tix` tests with `sha1`, formatting, and Clippy with
+  warnings denied. Native terminal interaction was not exercised.
+- <csr-id-8e6d76a34fff77fe2a886992cf4859d33bc184fb/> preview and select graph routes with Alt-hover
+  Shift previews previously followed the selected row even when the pointer was
+  on another graph line. Let Alt (Option on macOS) hovering a line temporarily
+  replace those highlights in history and the ref-tree. Alt avoids the terminal's
+  Shift-click text-selection override. Keep Shift's keyboard-driven selected-row
+  preview independent: leaving the lines or releasing Alt restores it if Shift
+  remains held. Alt-clicking a hovered line selects and reveals its nearest
+  selectable endpoint by displayed row distance, preferring the child on a tie.
+  Keep marker and label clicks unchanged, and select compressed summaries without
+  expanding them.
+  
+  Retain route identity alongside visible geometry rather than deriving it from
+  colors or adding it to graphical tile encoding. History hit data captures both
+  endpoint commit IDs so a stale rendered frame cannot select replacement rows.
+  Ref-tree sidecars follow shared tails and count-boundary splits. Resolve cell
+  coordinates using curve or glyph geometry; tightly packed lines sharing a cell
+  choose the route nearest its center, with stable crossing priority independent
+  of highlights. Mouse reports currently provide no sub-cell position.
+  
+  Reuse the retained viewport for hit testing and redraw on route changes, without
+  recomputing lanes for ordinary motion. Remap stationary pointers after scrolling
+  or layout changes. Respect clipped panes, popups, numbered navigation choices,
+  focus loss and external-tool handoff. Read modifier state from mouse reports;
+  enhanced keyboard events update hover when Alt is pressed or released over a
+  stationary pointer. Track left and right modifiers independently and preserve
+  ordinary Alt-modified shortcuts. Interactive fallback text retains local
+  geometry for hover; non-interactive text sizing still skips it.
+  
+  Cover geometry and palette-independent route identity, checkpoints, fractional
+  strands, selection overrides, nearest endpoints, compressed rows, stale history
+  frames, clipping, stationary scrolling, count boundaries, overlays and offscreen
+  ref-tree jumps. Cover independent Alt/Shift state, modifier release and lifecycle
+  recovery. Synchronize the behavioral specification.
+  List both Alt/Option gestures in history and ref-tree keyboard help and the
+  README, with rendered-help regressions covering discoverability.
+- <csr-id-d39dfdcf198dd6f1074fd4c22680d8db72c23f1a/> use an arrow mouse pointer
+  Mouse input selects Tix rows, but Rustty can retain the text-selection I-beam.
+  Request the normal arrow using the Kitty pointer-shape protocol whenever Tix
+  captures input. Reuse terminal recognition without requiring graphical tiles or
+  cell pixel dimensions, and send no pointer commands to unknown or multiplexed
+  terminals.
+  
+  Set the arrow after enabling capture. Reset to text after disabling capture,
+  then send Kitty's empty reset to release the override. Ghostty and Rustty accept
+  only the literal shape names and ignore the empty reset. Keep these commands in
+  the shared input lifecycle so exit, panic cleanup and external-program suspension
+  reset the pointer, and resuming input selects the arrow again. Noninteractive
+  output does not change the pointer.
+  
+  Add focused protocol coverage and update the terminal lifecycle specification.
+  Validation: all 917 `gix-tix` tests with `sha1`, package formatting, and Clippy
+  with warnings denied pass. Live terminal rendering was not exercised.
+- <csr-id-8d3b74a4c0e8a0b1846846c6f75d38666a326b6b/> round graphical ref-tree bends
+  Ref-tree connectors used cell-local elbows even in Kitty-compatible terminals,
+  while history already had sampled curves. Reuse that curve geometry across
+  ref-tree rows and ease shared-parent junctions into their vertical stems.
+  
+  Retain explicit graphical routes when splitting a node and its connector into
+  separate rows, keeping straight stems beside the node and starting each connector
+  at the next row boundary. Round the complete cached layout before clipping so
+  curves remain aligned while panning. Preserve existing node and count-boundary
+  positions, labels, route colors, highlights, scroll bounds and mouse targets.
+  The text fallback retains its existing cell connectors.
+  
+  Keep the existing ref-tree layout tests unchanged and add focused coverage for
+  curve metadata, shared-parent easing and unchanged layout/fallback paths, both
+  with and without reachability boundaries. Update the ref-tree specification.
+- <csr-id-13a08a20febc070e8218939c2e9b492a33e9358f/> select visible rows with mouse clicks
+  Mouse capture was already enabled, but button presses were ignored. Allow a
+  left-button press on history text or a commit marker's cell to select its row.
+  Support HEAD markers, review diamonds, compressed-history circles and their
+  count labels in both text and Kitty rendering. Select changed-file text and
+  focus its pane, and select ref-tree markers or labels without pinning them.
+  
+  Record clipped hit regions while drawing, using the final lane positions,
+  metadata alignment, viewport offsets and text widths. Reuse the history region
+  allocation between frames. Cover those targets with inert regions wherever
+  panes, dividers, notices or popups are drawn; graph connectors and trailing
+  whitespace have no target. Keep the ref-tree's count anchor and panned viewport
+  when selecting a visible node.
+  
+  Route history and file clicks through ordinary selection actions. Capture the
+  history row's commit identity as well as its displayed index, so a delayed draw
+  after a background refresh cannot redirect the click to another commit. Clear
+  ref-tree targets when its layout is invalidated. Respect focus, entry-number
+  and numbered-topology prompts, and tree-selection eligibility and stages.
+  Allow click navigation during paused rebase sessions, and prevent ref-tree
+  clicks from falling through to history targets. Selection never opens a diff,
+  expands a summary, checks out a commit or changes a reference.
+  
+  Regression coverage exercises graphical and text markers, horizontal and
+  vertical panning, wide glyph cells, compressed rows, stale history identities,
+  file dividers and focus, fullscreen panes, popup occlusion, ref-tree clipping,
+  layout invalidation, count anchors and modal choices.
+- <csr-id-081299dac0b678ad9fb78f3b78e10d8aa0e6cdc8/> separate graphical routes sharing a commit lane
+  Petal's three child connections to `5450d57` collapsed onto the same
+  pending-parent rail. Their colors and selection overlapped for several rows,
+  hiding the individual connections even when the primary route kept its color.
+  Preserve every child-to-parent connection until its actual parent marker.
+  
+  Assign stable slots from the complete displayed history. The established
+  first-parent route keeps the commit-column center; other connections occupy
+  slots one third of a terminal cell apart on its right. Size each column from
+  its rightmost active slot, leaving at least two thirds of a cell before the
+  next column and using a one-cell minimum. Future children do not reserve blank
+  gutters. Crowded bundles expand as their strands arrive, without reassigning
+  slots or merging connections. Metadata alignment and horizontal scrolling
+  include the actual graph width.
+  
+  Reuse graph edge indices for active-route checkpoints, with colors and slots
+  stored separately from logical commit columns. Reconstruct selections by the
+  exact child/parent edge, so highlighting one connection does not select its
+  neighbors after their source commits scroll away. Keep the compact text and
+  ref-tree layouts.
+  
+  Extend graph tiles with fractional endpoints and explicit arrivals at the
+  parent marker. Match neighboring curve directions at exact third-cell
+  coordinates, render each strand independently, and retain cells touched by
+  fractional stroke coverage. Preserve the existing route palette and mainline
+  ownership policy. Teach graphical tagging to include edge-only cells.
+  
+  Avoid generating the discarded text graph for Kitty frames. Bound chamfer
+  updates to each route's cells, reuse the junction table across rows, and skip
+  shared-junction easing for strands whose boundary positions are unique.
+  
+  Regression coverage includes the three-connection Petal topology, twenty
+  separate incoming routes, delayed arrivals widening a compact gutter without
+  breaking position/color/highlight continuity, selection across checkpoints,
+  fractional encoding, explicit arrivals, and tile coverage at several cell
+  sizes. Adapt route-color assertions to the fractional slots and closer columns;
+  keep the direct-route geometry tests.
+- <csr-id-8eb581d73c37cfb10f91466689a7d8d8153b90c7/> round graphical history bends
+  Dense history graphs make sharp transitions and shallow branch departures
+  conspicuous. Keep commit positions, lane endpoints, and collinear runs intact,
+  and soften direction changes with broad quadratic curves sampled into six
+  segments.
+  
+  Match unique incoming and outgoing routes and carry their neighboring slopes
+  through graph-tile encoding. Trim adjoining segments by up to one cell width,
+  capped at 40% of the row height. Generate shared corners in local coordinates
+  so both rows use the same samples. Reduce shallow turns when necessary to keep
+  highlighted strokes and antialias coverage inside their existing tiles.
+  
+  At node departures and multi-route junctions, add vertical end legs and local
+  rounded elbows within each edge's row and lane span. Departing legs use half
+  of the edge's available height; arriving legs use the bottom quarter of the
+  row. This prevents a relocated shared-parent rail from bending into the current
+  child's marker, as seen around `f2b42b2` in Petal. Passing rails also leave a
+  small marker gap; actual node connections stay continuous. Carry the resulting
+  straight-run slopes, including fractional cell slopes, across unique row
+  boundaries. Render two context rows on either side of the viewport: a neighboring
+  row's opposite junction can change its visible slope.
+  
+  Average four subpixel stroke samples to avoid the apparent loss of weight on
+  diagonal and curved routes. Preserve center-sample color priority so existing
+  rails keep their color at joins. Skip the extra samples where center distance
+  proves their coverage is uniformly empty or full.
+  
+  Focused regression tests cover visible rounding, shared samples, node and
+  junction tangents, shallow-route clipping, stable stroke weight, encoding,
+  colors, and viewport/checkpoint consistency. Existing direct-route inputs stay
+  unchamfered, and color checks retain their RGB invariants with the new alpha
+  coverage. Update the graphical history specification alongside the rendering.
+- <csr-id-4ee7be767732b376fef80d58b3cd472b9229b637/> draw straight graphical history routes
+  Merge-heavy histories such as Linux make stepped graph routes hard to follow.
+  Draw each history transition directly between its endpoints at the terminal's
+  actual cell dimensions, preserving route colors, node styling, and cyan
+  navigation previews. Remove bend ranking and detour metadata from graph tiles.
+  
+  Keep unrelated crossings distinct with consistent direction-based priority for
+  equal slopes and clearance along the overpassing stroke, including shallow
+  crossings. Text graphs and the ref-tree's connector layout retain their geometry.
+  
+  Treat the 1,024-image cache size as a reuse target so every visible tile variant
+  can stay graphical. Reuse images and placements, evict unused images under
+  pressure, and reclaim excess images after draws and clears.
+- <csr-id-46836ccc9202296c72c93f4f7332b4e3282d7589/> preview every topological route while holding Shift
+  The selected-path preview only appeared after an ambiguous topological move,
+  so it did not show available directions before moving or expose a unique
+  parent or child route. With enhanced Kitty keyboard reporting, holding Shift
+  highlights every available route above and below the current selection in both
+  history and the ref-tree when no numbered path choice is active.
+  
+  Render the union of routes to the existing topological destinations, including
+  contracted paths that reconverge and compressed display rows. A numbered choice
+  takes priority: highlight only its selected route, including while cycling with
+  Shift held. Finishing or cancelling the choice restores all available routes if
+  Shift remains held. Releasing Shift leaves the ordinary or pending-choice
+  preview. Movement, immediate navigation to a unique destination, choice cycling,
+  submission, and cancellation keep their existing behavior.
+  
+  Track left and right Shift independently, request redraws without treating a
+  modifier press as a command, and clear transient state on focus changes or
+  before another input loop or external program can consume a release.
+  
+  Tests cover protocol gating, both Shift keys, focus and release recovery,
+  single routes in both directions, reconvergence, dead ends, compression,
+  multiple routes across checkpoints, both renderers, numbered-choice priority,
+  cycling, and restoring all routes after cancellation. The focused topological
+  and held-Shift suites pass at this commit.
+- <csr-id-a47e4a69990119b3653fd8de99cbeaec1b8b867e/> preview the selected topological navigation path
+  A pending parent or child choice previously showed only a number in the source
+  commit marker, making it difficult to see where Enter would move the cursor.
+  Highlight the actual chosen route in history and the ref-tree, including
+  contracted commits, compressed segments, and reachability boundary connectors.
+  
+  Keep the candidate traversal's predecessor path and carry selected incoming
+  and outgoing edges through lane rendering. Kitty draws the chosen path with a
+  thicker cyan stroke above unrelated crossings; text rendering emphasizes its
+  glyphs while preserving commit marker colors. Cycling refreshes the preview,
+  submission or cancellation clears it, and a display graph rebuild cancels
+  stale indexed choices. Ref-tree placement is refreshed when the chosen edge
+  changes, including when counts stay anchored elsewhere.
+  
+  Regression coverage exercises both renderers, parent and child choices,
+  contracted and compressed paths, clipping/checkpoints, shared-parent lanes,
+  cache invalidation, node colors, crossing priority, and graph changes while a
+  choice is pending. Validate with the `gix-tix` test suite and raster previews.
+- <csr-id-5ff97de2c42a495b54a8efda3bc66476148d4785/> draw connected commit graphs with Kitty graphics
+  Text cells cannot connect adjacent commit discs or distinguish overlapping
+  lane shifts reliably. Preserve each visible edge's endpoints and render
+  cell-sized curves, circles, review diamonds, and compressed-history rings
+  with the Kitty graphics protocol. Keep HEAD and navigation labels as text.
+  Rounded ref-tree connectors use the same tile backend.
+  
+  Cache uploaded tiles per instance and reuse their placements. Redraws remove
+  covered placements, pixel-size changes rebuild tiles, and terminal suspension,
+  normal exit, errors, and panic restoration delete only owned image numbers.
+  Normal-screen exit restores Unicode graph cells before deleting images.
+  
+  Track per-image placement counts so cache eviction never scans every visible
+  placement for each cached image. A Linux scrolling profile attributed 96% of
+  main-thread CPU during sustained scrolling to that nested search after the
+  1,024-image cache filled. Reject new variants in constant time while every
+  cached image is still visible, and release obsolete placements before looking
+  up replacements so the same frame can reuse newly free slots. A 200-by-80-cell
+  counting-writer benchmark with 1,200 variants improves saturated warm frames
+  from 1,423 ms to 2.32 ms with identical output volume; ordinary cached frames
+  remain about 2.1 ms.
+  
+  Recognize Kitty, WezTerm, and Ghostty conservatively and retain text output
+  for other terminals, multiplexers, unavailable cell geometry, and diagnostic
+  runs. Avoid graphics queries because the current input parser would interpret
+  APC replies as key events. Ordinary text cannot opt into internal tile decoding.
+  Default terminal colors are queried; indexed colors use xterm RGB values.
+  
+  Shared memory is not a shared terminal texture cache: Kitty unlinks its POSIX
+  shared-memory input after reading. Small cached tiles therefore use portable,
+  quiet, chunked direct transfers without new dependencies or retained files.
+- <csr-id-1f3266fcf5090f219027ac3d3fb40d74ad223e5c/> return to history before quitting the ref-tree
+  The ref-tree previously treated `q` as an immediate application exit,
+  so it bypassed the history view's panel-closing sequence introduced in
+  8dfa946af097553cb92c64f87e4a947e523566dc. Return to history first so
+  subsequent quit actions close the commit message and changes panes before
+  exiting.
+  
+  Route the key through the existing ref-tree action handler and reuse its
+  history-return behavior. Close shortcut groups, cancel any pending
+  navigation choice, preserve history's panels and the ref-tree selection,
+  and ignore quit repeats and releases. Returning also works during a
+  background task; the existing normal-exit guard still applies in history.
+  Keep `Ctrl-C` as direct force quit and label the footer `q history`.
+  
+  Synchronize `spec.md` and cover key/action dispatch, panel-closing order,
+  background tasks, navigation-choice cancellation, force quit, and the footer.
+- <csr-id-cf04efdb4e78f99b87baabc8b1e2d3034df8e47d/> navigate full-screen commit messages with familiar keys
+  Full-screen commit messages previously supported full-page scrolling, but
+  `j`/`k`, half-page controls, and boundary keys still navigated the hidden
+  history. Route these existing actions to the message offset while its pane
+  is full-screen, preserving the selected commit even when all content fits.
+  
+  `j`/`k` and arrow keys scroll one line, `Ctrl-d`/`Ctrl-u` scroll half the
+  message viewport, and `g`/`Shift-g` or Home/End jump to its bounds. Clamp
+  all movement and advance at least one line for a tiny half-page viewport.
+  Keep side-pane navigation unchanged and advertise the new controls only
+  when the full-screen message overflows.
+  
+  Update `gix-tix/spec.md` and tests for offsets, clamping, fitting messages,
+  returning to history, key decoding, repeats, releases, and status hints.
+- <csr-id-9e6c29a54bec60095fa83decbbf48b397f15119d/> close panels before quitting with `q`
+  Previously `q` returned focus from a changes pane to history, while pressing
+  it from history exited even with the commit message or changes views open.
+  Make it unwind those views in a predictable order: close the commit message,
+  disable both changes panes regardless of focus, and only then exit tix.
+  
+  Reuse the existing panel toggles so closing resets their view state. Detect
+  changes-mode transitions in the event loop so closing through `q` also joins
+  diff workers and disables worktree monitoring. Panels can close during a
+  background task; the existing exit guard still applies once they are closed.
+  Ignore quit repeats so one held key cannot dismiss successive panels.
+  
+  The footer describes the next quit action, and the commit pane advertises
+  `m`/`q` close. `Esc` still returns focus from changes to history, and `Ctrl-C`
+  still forces exit. Keep the specification and regression tests synchronized.
+- <csr-id-2c8129e7ac4bf44441da9a0d74db6a4b166e68b7/> make the commit view expandable to full-screen
+  The commit message pane used half the terminal width and showed its status
+  only when the message overflowed. That left its viewing controls undiscoverable
+  for short messages and provided no way to use the whole screen for reading.
+  
+  Bind backtick to expand an open commit pane and restore its side-pane layout.
+  Reuse the bottom-margin status for the expand/restore and close controls,
+  showing page-navigation keys only when the rendered message overflows.
+  Closing the pane resets its size for the next opening. Full-screen paging
+  stays in the message, and covered changes panes cannot take keyboard focus.
+  Keep notices and prefix popups available over the expanded view.
+  
+  Update `gix-tix/spec.md` and regression coverage for the binding, layout,
+  overflow hints, paging focus, and closing/reopening behavior.
+- <csr-id-2992e57818f7d428ca3f08e837a8ba7863407171/> condense ref-tree controls into prefix menus
+  The ref-tree footer listed tag and count state alongside keyboard, mouse,
+  paging, pinning, and return shortcuts. Most controls were clipped at normal
+  terminal widths even after Actions gained a prefix popout.
+  
+  Keep the ordinary footer to `p command`, `v view`, `a actions`, `? help`,
+  and quit. View contains tag and count-anchor commands and their current
+  state. Help contains top/root selection and return-to-history commands,
+  followed by the direct navigation and pinning hints. Preserve the immediate
+  child-choice controls in the footer while topological navigation is pending.
+  
+  Share command bindings, menu balancing and scopes, wrapped popout rendering,
+  held-prefix help and single submission with history. Preserve direct keys
+  and keep View open for consecutive display changes. Refresh prefix styling
+  when a held gesture is cancelled during drawing, so hidden selections do not
+  leave a stale highlighted footer label.
+  
+  Regression coverage verifies the compact footer, moved hints and count state,
+  View and Help dispatch, held command submission, menu scope, and independent
+  history bindings. The implementation, tests, and `spec.md` form one patch.
+- <csr-id-d56f2987b6429879bea84771900f8112342b0b59/> share action prefixes and menus with the ref-tree
+  The ref-tree previously used a separate `e edit` sequence and inline hints,
+  so its reference operations behaved differently from the history Actions
+  prefix. Replace it with `a actions` using the shared command catalog, popout
+  renderer, held-prefix gesture handling, and command menu.
+  
+  Offer `a i` for pinning displayed references, `a d` for eligible local branch
+  deletion, and `a r` for uniquely mapped remote reference deletion. Bare `p`
+  opens the node's available commands; `<enter>` still pins directly. Preserve
+  protected-reference rules and keep tree command identities distinct from
+  history operations sharing the same shortcuts.
+  
+  Taps toggle the group and allow consecutive actions; holding browses the
+  rendered commands with contextual help and submits once on release or Enter.
+  Navigation, Escape, competing input, and unavailable popouts retain the
+  history cancellation rules. Menus share scoped filtering, numbered commands,
+  exact-command recall, and redraws from the cached tree background.
+  
+  Update `spec.md` and cover prefix toggles, deletion eligibility, pinning,
+  held selection and submission, shortcut colors, small-terminal cancellation,
+  and command-menu filtering, recall, and cached redraws.
+- <csr-id-9573961958942819de2a413f41fdd74c57d61ae8/> offer every configured agent trailer value
+  Treat `tix.trailer.assistedBy` and `tix.trailer.coAuthoredBy` as
+  multi-value settings so switching models does not require replacing the
+  previous identity. The commit editors previously used only the last
+  configured value, hiding other models declared in the same or earlier
+  configuration sources.
+  
+  Read every value with its containing section and offer all identities in
+  configuration order in new-commit and reword editors. Keep each value's
+  source comment, validate every configured value, and retain built-in
+  defaults only for unset keys. Existing trailer keys still suppress all
+  suggestions for that key, and each suggestion remains an explicit opt-in.
+  
+  Update `gix-tix/spec.md` and cover repeated local values, API overrides,
+  repeated identities, source provenance, and invalid earlier values followed
+  by valid ones. The new regression failed before the implementation.
+- <csr-id-4bbee8d7b19bd4d746a243a50100903af26bbfed/> list and recover saved stashes
+  Saved work could become invisible when its associated commit left the Tix
+  view. Expose `tix stash list` independently of history decorations, including
+  orphaned, malformed, and unreadable associations as well as current-worktree
+  review stashes. Print the stash object, original base, state, and full ref.
+  
+  Add `tix stash restore STASH` to restore a chosen reference or unique object
+  prefix at the current checkout. Reject ambiguous selections, apply the
+  captured object ID, and consume only the selected unchanged reference after
+  successful restoration. Failures return an error and retain all saved state.
+  Save and restore feedback goes to stderr; listing remains read-only and works
+  while a rebase is paused. Document a visible TODO commit for longer-lived work.
+  
+  Regression coverage restores staged, unstaged, and untracked state after an
+  external Git rewrite, checks orphan discovery and read-only enumeration, and
+  verifies ambiguous selections and failed restores preserve recovery refs.
+  All 22 stash-related tests and 81 CLI tests pass, as do formatting and Clippy.
+- <csr-id-c3e7e5e615ae8d4763a0d7b0b959a0761e95dfbc/> color action shortcuts cyan
+  Underlined shortcut characters were easy to overlook, and explicit hints
+  such as `p command` and signature verification need the same emphasis.
+  Use cyan for action and prefix keys in the footer, prefix popups, and pane
+  status lines while retaining their labels and bindings.
+  
+  Keep the cyan on shortcut glyphs when their containing group reverses its
+  colors. Held selections retain their bold styling and inactive toggles
+  remain dim. Navigation hints, command-picker shortcut sequences, and
+  history badges keep their existing styling.
+  
+  Update `spec.md` and the existing UI regression assertions for normal,
+  reversed, wrapped, and held states, including signature verification and
+  pane hints. Validate the UI tests with `sha1` and with
+  `sha1,blocking-network-client`, plus the crate's formatting check.
+- <csr-id-191e581764dc4aaf492846270856273757a0f6f5/> group worktree conflicts above other changes
+  Unresolved paths were mixed into the unstaged group below staged changes,
+  which could hide conflicts that needed attention. Order worktree status as
+  conflicts, staged changes, then unstaged and untracked changes, retaining raw
+  path order within each group and keeping file diffs paired with their paths.
+  The shared status conversion applies this order to monitored refreshes too.
+  
+  Show an `↑ conflicts ↑` divider below conflicts when another group follows,
+  with a bright-red rail matching the conflict markers. Keep the existing green
+  `↑ index ↑` divider below staged entries and account for both non-selectable
+  rows in pane sizing, paging, scrolling, and overflow counts.
+  
+  Update `spec.md` and regressions for two real merge conflicts alongside staged
+  and unstaged paths, monitored status, both divider rows, and path navigation.
+- <csr-id-f6f7dce11896972157108e3f19ee03312725ea08/> skip notifications for ignored worktree files
+  Avoid invalidating the changes pane when ignored files are written in
+  directories that still need native watches. Select the repository monitor's
+  `ExcludeIgnoredFiles` mode when Tix starts worktree monitoring or enables it
+  again. The monitor preserves tracked paths and signals that may require
+  directory reconciliation.
+  
+  Keep ignore-rule and attribute invalidations for real status dependencies.
+  Cover re-enabling subscriptions alongside option preservation and document
+  which worktree events reach status.
+- <csr-id-a305d40422b787638656ac7e51a75bb258699536/> consume monitored status snapshots
+  Tix needs repeated status queries without rebuilding the worktree view
+  or recomputing line counts for unaffected files. Consume the status
+  monitor's refresh coverage and deltas. Recompute counts for covered
+  worktree paths even when their status classification stays the same.
+  
+  Reuse line counts for unchanged staged blobs while indexed attributes,
+  external and `info/attributes` paths and contents, and resolved configuration
+  with its source and trust metadata continue to match. Reopen diff workers
+  when configuration changes and rebuild their attribute stacks per batch.
+  Publish the cache key only after display population succeeds, and recover
+  with a full refresh after discarding an update.
+  
+  Use the same three-worker limit as `gix status` on macOS to reduce system CPU
+  use during hunk staging. Preserve the limit when coverage changes. Keep
+  filesystem servicing and snapshot deadlines separate while the view is
+  hidden, and clear watch warnings after coverage is verified again.
+  
+  Service project and submodule notifications together between snapshots.
+  The changes pane acquires a worktree status handle on demand and releases
+  it as soon as the checkout is clean. The project keeps observing its
+  submodules, so a submodule-only commit can bring the gitlink back into
+  the pane after its cache was released.
+  
+  Keep the implementation, regressions, and Tix specification together.
+  Cover unchanged and changed staged blobs, multiple rows sharing a path,
+  and changes to indexed or external attributes and configuration. The
+  worker limit and staged line-count reuse adapt `26c9266163` and `8119f511e8`.
+  
+  The Windows x86_64 and ARM64 test jobs timed out waiting for the gitlink
+  after cleaning the checkout. Let native watches settle before committing
+  in the submodule so cleanup notifications cannot obscure the event under
+  test. A full worktree invalidation also schedules a refresh. Verify the
+  changes pane shows the submodule without an explicit invalidation.
+
+### Bug Fixes
+
+- <csr-id-43e8a1f10c525f18e95dd6962d4d046e34daa430/> avoid quadratic cost of long lines in structural diffs
+  Opening a structural diff parses changed files from the repository, so a
+  commit from someone else can supply the input. Each declaration is
+  padded to its source column, by copying everything before it on its line
+  with non-whitespace turned into spaces. With many declarations on one
+  line, time and memory grew with the square of their number. A 100 KB
+  line of 10,000 empty Rust functions took 1.2 GB of memory. Python
+  assignments separated by semicolons had the same problem.
+  
+  The padding has been there since structural diffs were introduced, to
+  preserve the indentation of declarations. It also indents fields of
+  tuple structs, which are often on one line, so keep it, but limit it to
+  256 characters. Keeping only the whitespace at the start of the line
+  would change how those fields look, and wouldn't help if there is a lot
+  of it.
+  
+  Finding the start of the line for each declaration also took quadratic
+  time. With only the padding limited, 200,000 empty modules on one line
+  still took 15 seconds. Use the column that `tree-sitter` already
+  provides. If the line starts with a lot of whitespace, checking if each
+  closing brace has only whitespace before it was slow as well, so check
+  backwards from the brace. Those modules now take 0.8 seconds, and the
+  10,000 functions take 17 MB.
+  
+  In about 80,000 Rust, Python, and TOML files from published crates and
+  local Python installations, this changes the outlines of only 50. All
+  are generated bindings with lines longer than 256 characters.
+  
+  Structural diffs aren't in any regular release yet.
+- <csr-id-7a3a5ff3bfa9a998dbda2d7f3666438fac3e02e6/> keep files without an outline when hiding modifications
+  With modifications hidden in a structural diff, modified files are only
+  kept if their outline has additions, deletions, or renames. If a file
+  couldn't be outlined, for example because of a syntax error or because
+  it is nested too deeply, it was left out without a warning, even if it
+  added declarations. If it was the only changed file, the view said "No
+  additions, deletions, or renames."
+  
+  Keep such files, so that the view says that the outline is unavailable
+  and why. Files in unsupported languages never have an outline, so keep
+  leaving them out. The test that was added with the filter checks that.
+- <csr-id-fd39af5d2f86241018f2dfe26ec518c22e04ebd7/> allow some wide whitespace in Python in structural diffs
+  Structural diffs report an error for Python files with any run of
+  whitespace wider than 256 columns, because enough indentation levels
+  crash `tree-sitter-python`. That also rejects harmless files, such as
+  ones with 260 spaces in a string.
+  
+  A few wide runs can't cause the crash, which takes at least 384 levels.
+  Each level is at least a column wider than the one around it. So at most
+  256 levels fit in 256 columns, and every further level needs a wider run
+  of its own. Only report the error if there are more than 100 of those,
+  which limits the number of levels to 356.
+  
+  Checking if a wide run is indentation would be more precise, but that
+  depends on strings, comments, and line continuations, and a mistake
+  could bring the crash back.
+- <csr-id-7a256fac39580a645a72b95f0d016259da528515/> avoid crashes on deeply indented Python in structural diffs
+  Opening a structural diff parses changed files from the repository, so a
+  commit from someone else can supply the input. The scanner in
+  `tree-sitter-python` 0.25.0 saves its open indentation levels in a
+  1024-byte buffer. It checks that one byte is left, but then writes two.
+  If an odd number of strings is open, it writes one byte past the end,
+  and `tree-sitter` aborts the process.
+  
+  A string inside 511 nested `if` statements is enough. With 255 nested
+  f-strings, 384 levels are enough. This has been possible since
+  structural diffs gained Python support.
+  
+  The problem is reported upstream with a one-line fix, in
+  https://github.com/tree-sitter/tree-sitter-python/issues/350 and
+  https://github.com/tree-sitter/tree-sitter-python/pull/351. But the pull
+  request has been open without a maintainer's review since September
+  2026, and the latest commit on the default branch is from September
+  2025. Structural diffs aren't in any regular release yet, so don't wait
+  for that to keep the crash from being released with them.
+  
+  Instead, report an error for Python files with more than 256 columns of
+  consecutive whitespace. Each level is at least one column wider than the
+  one around it, so this keeps the number of levels safe without having to
+  tokenize Python. It can reject harmless files, but the widest whitespace
+  in about 7,800 files from local Python installations is 72 columns. The
+  check can be removed once there is a release with the fix.
+- <csr-id-eab76a10ed4fbd6de7077a339a9027b5f9be8dbb/> avoid stack overflows on nested code in structural diffs
+  Opening a structural diff parses changed files from the repository, so a
+  commit from someone else can supply the input. Outlining recurses into
+  nested modules, types, and `cfg()` predicates without a limit, as do
+  rendering and dropping the outline. Enough nesting overflowed the stack,
+  which aborts `tix`. Most of the recursion has been there since
+  structural diffs were introduced, and nothing suggests the lack of a
+  limit was deliberate.
+  
+  This runs on the main thread. With the 8 MiB stack that is usual on
+  macOS and Linux, a release build aborted on a one-line file with 20,000
+  nested modules. With 1 MiB, the default on Windows, about 700 were
+  enough.
+  
+  Measure the depth of the syntax tree without recursion, and report an
+  error for that file if it exceeds 256. This limits every outline
+  function that recurses into nested Rust or Python code, except for
+  `cfg()` attributes inside function bodies, so those functions can stay
+  simple. At the limit, nested modules need less than 256 KiB of stack in
+  a release build and 768 KiB in a debug build.
+  
+  Don't count function bodies, as they aren't outlined, and method chains
+  in them can be deep: one function in the build script of `curl-sys`
+  reaches 339 levels. Without those, the deepest of about 33,700 files
+  from published crates and local Python installations has 130 levels.
+  Inside function bodies, only `cfg()` attributes are evaluated, so limit
+  that recursion separately.
+  
+  Only check Rust and Python. The TOML outline doesn't look inside values,
+  and Markdown can't be nested deeply enough to overflow the stack.
+  
+  Structural diffs aren't in any regular release yet.
+- <csr-id-a4413d461faefcd0963c9abaeac74862541f88b3/> avoid crashes on Markdown in structural diffs
+  Opening a structural diff parses changed Markdown files from the
+  repository, so a commit from someone else can supply the input. With
+  `tree-sitter-md` 0.5.3, a line with 255 nested block quotes, which can
+  be just 255 bytes, aborts `tix`. The block scanner copies its open
+  blocks into a 1024-byte buffer without checking that they fit, and
+  `tree-sitter` only asserts the length after the out-of-bounds write.
+  
+  Require `tree-sitter-md` 0.5.4, which limits the number of open blocks
+  and parses further markers as text. Raise the requirement as well as
+  the locked version, so that builds with other lockfiles can't select
+  the affected release. `tree-sitter` itself can stay at 0.26.13, because
+  the bug is in the Markdown scanner.
+  
+  The new version also fixes two other problems that repository content
+  could trigger, according to its upstream reports:
+  
+  - On Linux with glibc, a digit followed by a non-ASCII character where
+    a list marker can start could cause a segmentation fault.
+  - Long runs of `*`, `_`, `` ` ``, or `~` took quadratic time to parse.
+  
+  Structural diffs aren't in any regular release yet, so this keeps the
+  crashes from being released with them.
+  
+  The regression test aborts the test process with 0.5.3.
+- <csr-id-876da30511adb840c5533e4dea68b01527d75656/> honor repository sync policy when writing the index
+  Tix can construct an index directly from a conflict plan, rebuild it
+  from a tree during rollback, or update selected paths in an existing
+  index. All three writes need the same repository policy regardless of
+  where their index came from.
+  
+  Pass the resolved `core.fsync` and `core.fsyncMethod` selection alongside
+  sharing permissions to `File::write()` in one place. Exercise conflict
+  publication with `core.fsync=index` and verify that the repository held
+  across the pause retains the configured method.
+- <csr-id-5baf898973e47e99b28b41279be249081de2cb97/> check close before replacing the PR cache
+  Publish the cache through `gix_lock::File::commit_closed()` so a deferred
+  write error leaves the last successful snapshot in place. Exercise cache
+  publication and lockfile cleanup in the existing refresh test.
+- <csr-id-45fb0667a8ba9d33fae961985a1114d93a42ea86/> allow pushes above already published pending history
+  Tix blocked a fast-forward of `tix-improvements` because a commit far
+  behind the destination tip carried an old replay marker. The two
+  outgoing commits were final, and replaying the ancestor would rewrite
+  history already on the remote.
+  
+  When the visible-history check finds a pending commit, ask Git for the
+  push mapping and destination tip with a dry run. Exclude that tip's
+  ancestry from the check and bind the push to the observed tip with an
+  explicit lease. Inspect the original commit objects while keeping the
+  existing source locks. An initial non-fast-forward rejection still
+  requires confirmation, and the force retry validates again.
+  
+  Cover a mapped remote branch with a published pending ancestor, a
+  confirmed force retry, and deletion of the destination both before
+  validation and between validation and the actual push.
+- <csr-id-91dc2578e43f966495fd292c2919b1581e91b7a9/> scope direct edit checks to affected commits and their parents
+  While fixing pushes above already published pending history, Tix also
+  refused to amend a finalized commit over 100 commits away from the
+  pending replay. An immediate finalized parent already supplies the
+  recorded tree for the edit.
+  
+  Extend the scope used by rewording to direct content edits. Check the
+  affected checkout path and the edited commit's immediate parents for
+  content changes. Keep the existing handling for pending parents,
+  metadata-only edits, reviews, and saved plans.
+  
+  Test an index amend above a finalized parent and an older pending
+  commit, including the resulting tree, parent, and final state.
+- <csr-id-60a313fa93dfcdafc338e2966183284531753948/> log causes of worktree status failures
+  A failed worktree refresh after a large amend left stale rows visible until
+  the retry deadline. The warning showed only the outer status error, so the
+  log could not identify the operation that failed.
+  
+  Record the full error chain, the checkout's private Git directory, the
+  requested refresh mode, and the elapsed time of the failed attempt. The
+  checkout identifies the affected UI when several instances share a daily
+  log. Exercise the warning with a wrapped I/O error.
+- <csr-id-2712c1a6b8864da4758b5d7a08f7404c585e1d5a/> allow rewording above untouched pending history
+  A plain Tix session in `dua-cli` refused to reword the local `main` tip because two older commits already on `origin/main` carried pending replay markers. Travelling to the tip could not help because it was already final and travel preserves the older ancestry.
+  
+  Limit the pending-checkout scan for metadata-only edits to the commits the operation can rewrite. A reword keeps the exact ancestor snapshots already used by the finalized tip. Content edits and plans still validate their existing scope.
+  
+  Exercise the editor path with the pending ancestor visible, and check that the new message preserves the tip's tree, ancestry, and final state.
+- <csr-id-51500ee27dc9c27d1e4671316a23f32a1809807d/> reopen changes safely for externally saved rebases
+  Saving a rebase conflict from the CLI can reopen Changes in an already
+  running TUI. When the panes were hidden, the redraw used a missing
+  line-diff pool and exited. Reopening the worktree pane also needs to
+  resume filesystem monitoring.
+  
+  Synchronize the line-diff pool and worktree monitoring in the event loop
+  before rendering. This covers changes to pane visibility from rebase
+  state discovered on disk as well as key actions.
+  
+  Exercise the failure in a terminal by applying a conflicting CLI rebase
+  while Changes is hidden. Verify that the pause appears and that a later
+  worktree edit is reported without manual refresh.
+- <csr-id-b2d0a8d8ec5247956b9d2ec78c18dc9f28dc1495/> keep history open when a hidden branch disappears
+  The Starship checkout had local exclusions for the default branches of
+  two remotes. Deleting one of those branches queued a reference refresh,
+  which propagated the missing revision error and ended the Tix session.
+  
+  Resolve each hidden revision's reference and commit together. Omit
+  missing references from the refreshed snapshot so surviving exclusions
+  keep applying. Update the history toggle from the current snapshot.
+- <csr-id-d352c7a57e8480c571945735d24b1c233225e551/> allow rewording checkout history without pins
+  The CLI accepted an unpinned reword only for the tip of an attached
+  branch. It rejected ancestors and detached HEAD before the rewrite
+  engine could replay or update the checkout.
+  
+  Check for a path from HEAD to the target within the edit scope when
+  checking eligibility, including after the editor returns. A hidden
+  gap in that path cannot retain a rewrite that would leave HEAD behind.
+  Targets outside the checkout's rewrite path still need a covering pin.
+  
+  Cover eager replay with an unchanged tree, detached HEAD without a
+  branch, and rejection when checkout history cannot retain the target.
+- <csr-id-9520e14659a0bf077724aa02fa30b9f040c87fe8/> keep distinct model trailer suggestions
+  A commit may already credit one model before another model helps with
+  an edit. Hiding every suggestion for an existing trailer key makes the
+  new attribution harder to add.
+  
+  Compare each suggestion with the parsed trailers in the message body.
+  Preserve case-insensitive keys and compare values case-sensitively so
+  distinct model names remain available even when they share an email.
+  Use the same matching for configured new-commit messages.
+- <csr-id-609bc4b27c5a5078fe13dc2b83b828251efaf85d/> make red and green structural diff backgrounds clearer
+  Green additions could look like yellow modifications in a structural
+  diff without an unchanged row for reference. Increase both red and
+  green row tints so additions and removals read as distinct changes.
+  Increase word-level tints as well so they still stand out within a row.
+  
+  Keep the shades relative to the terminal palette and verify readable
+  foregrounds on light, dark, and unusual themes.
+- <csr-id-9239150321a819bd820e93cca109fe4ce8f596bf/> restore change workers for external merge conflicts
+  An open Tix session in the `gitoxide.grix` worktree exited when a
+  separate rebase checked out a merge replay conflict. The watcher
+  reopened hidden changes panes without recreating the line-diff pool,
+  so the first redraw returned a fatal error.
+  
+  Restore the pool and worktree watch coverage when the watcher enters
+  conflict resolution, then refresh worktree status. Exercise the external
+  checkout in a pseudoterminal, including a later worktree edit.
+- <csr-id-677f10c48c0a2732f1ab807e92b49edb1904d88d/> color directory diffstats on hover
+  Use the same theme-aware addition and deletion foregrounds for directory totals and per-file diffstats. The totals appear beside the hovered directory on the terminal background in both structural trees.
+  
+  The structural rendering tests verify both count colors and the background. The native hover tests and strict Clippy pass.
+- <csr-id-c55914af2db6078b4415a3902b50066cc2a57145/> fit structural file tree names and diffstats
+  Show directory totals on the hovered directory row in the overview and sidebar so the numbers stay next to their label. Keep the entry highlight on the filename and its label spans so line counts retain the terminal background.
+  
+  Size the sidebar from the widest tree row, including its diffstat or potential hover totals. Recompute that width after filters change and reserve a column for the diff on narrow terminals. Measuring potential totals keeps the split stable on hover.
+  
+  Verify inline placement, separate highlighting, and long filenames in the rendering tests. The native terminal tests check hover output on the directory row. All gix-tix test targets and strict Clippy pass with sha1, sha256, and http-client-curl.
+- <csr-id-02f058101f56ceeec5e85e4f05bbf8e6f89915e2/> distinguish file headers from diff content
+  File paths were easy to lose among hunk rows, especially while scrolling. Render filename rows in bold reverse video across the viewport in both built-in diff modes, including when frozen. Use the terminal defaults for the reversed colors so the band follows the active theme.
+  
+  Use the recorded patch filename positions to avoid styling hunk text as a header. Check the highlight, viewport width, and neighboring hunk styling in the existing frozen-header regressions.
+- <csr-id-9bd60790510e9afbbd5fdc484424046a19b04f9b/> persist fatal errors and panic diagnostics
+  A long-running Tix invocation for the Zed checkout exited after an external
+  rebase, but its daily log contained no error or backtrace. Returned errors
+  were formatted after the command's scoped logger had closed, and panic
+  output was only sent to the terminal.
+  
+  Initialize fatal diagnostics at the standalone entry point and retain their
+  dispatcher through command teardown. Save the complete error chain and
+  captured caller locations before returning the original error. Record
+  foreground and worker panics with their message, source location, thread
+  name, and a forced backtrace, then call the previous panic hook.
+  
+  Include the process ID and launch directory so failures from simultaneous
+  Tix invocations can be distinguished. Reuse the synchronous daily log and
+  retention policy independently of the active tracing subscriber, preserving
+  stderr traces, exit status, and terminal cleanup. Unavailable logging must
+  not replace the original failure.
+  
+  Validate discovery failures with normal, forest, and flat tracing, blocked
+  log-directory creation, foreground and worker panics with `RUST_BACKTRACE=0`,
+  and a real terminal hangup after UI teardown. The full Tix test suite,
+  strict Clippy, and workspace formatting checks pass.
+- <csr-id-f9f13bd558833c7449c4eea4390977879b548126/> leave the calling shell worktree before removal
+  Windows refuses to delete a worktree while the calling shell still holds its
+  current-directory handle there. Moving only the child Tix process was
+  insufficient, because the generated `wt` wrappers changed the parent shell's
+  directory only after removal finished.
+  
+  Park Bash, Zsh, Fish, and PowerShell at the filesystem root before invoking Tix,
+  and pass the original launch directory through `TIX_WORKTRUNK_CWD`. Restore that
+  directory before repository discovery so both standalone and embedded Tix keep
+  the original repository context and relative arguments. Apply any directory
+  handoff even after failure, otherwise restore the launch directory. Preserve
+  the previous-directory value in Bash and Zsh. PowerShell moves both its shell
+  location and native process directory, and restores inherited handoff variables.
+  
+  Nushell retains its native launch directory independently of its virtual CWD,
+  so document its existing Windows limitation rather than claiming its `cd` can
+  release that handle.
+- <csr-id-ea7941cbc3dcac1104f44654222474fce2165fcb/> require a graphics reply before hiding the text graph
+  Ghostty can disable Kitty graphics with `image-storage-limit=0` while
+  retaining its terminal identity. Tix previously trusted that identity and
+  replaced its text graph with images that the terminal silently ignored,
+  leaving the commit gutter blank. Glowstorm's graphics verification in
+  `catnip` demonstrated why an actual protocol acknowledgement is needed.
+  
+  Reuse the bounded Unix startup palette reader for a one-pixel direct
+  graphics query. Require an `OK` reply for the probe's image ID and a
+  device-attributes completion marker before enabling graphical history
+  and ref-tree rendering. Rejected replies, timeouts, queued input, and
+  unavailable query readers keep the existing text graph. Platforms
+  without the safe raw reader now use text instead of assuming support.
+  
+  Probe after default color detection so a graphics timeout retains its
+  partial reply state without another color reader consuming its tail.
+  Extend the input filter to suppress delayed or fragmented APC replies,
+  and keep image uploads quiet during drawing. Update `spec.md` and
+  the PTY terminal emulator, including Ghostty's disabled-graphics case
+  and the existing terminal-hangup test without a controlling terminal.
+- <csr-id-82caf604729f49f7bacbf53bd9bed7d23ea23b82/> finish shutdown when the terminal disconnects
+  Use the pinned Crossterm EOF/read-error fixes to leave the event loop when
+  terminal input disappears. Cover this with a private PTY that never becomes
+  a controlling terminal, so closing its master cannot deliver SIGHUP. Close
+  all terminal standard streams and require an error exit within the bounded
+  test wait, with the child always killed and reaped on test failure.
+  
+  The regression exposed a second problem: Ratatui's Terminal Drop retries
+  cursor restoration, then uses eprintln! on the disconnected stderr. That
+  panics, and the panic hook's ratatui::restore() also prints and panics, causing
+  SIGABRT. Attempt cursor restoration explicitly through the Kitty backend and
+  prevent the duplicate Drop attempt; retain the first restoration error.
+  Use non-panicking restoration and stderr writes during cleanup as well.
+  
+  Document the dead-input lifecycle and keep existing signal/normal-quit cleanup
+  behavior. All existing commits remain unchanged; this is an additive fix.
+  
+  Validated on macOS: 965 library tests, the binary test, eight PTY lifecycle
+  tests, formatting, and all-target Tix Clippy with warnings denied. The full
+  suite passes outside the sandbox; sandboxed FSEvents tests cannot start
+  streams. Both Tix and Ratatui resolve the same pinned GitHub Crossterm.
+- <csr-id-2178efe9661cc374b74bac1585d9b1da8e0c7d4b/> retain force-push leases for URL remotes
+  Branches created by `gh pr checkout` can track a fork through its URL without
+  adding a named remote or remote-tracking ref. Tix's confirmed retry previously
+  used plain `--force-with-lease`, which then expected the destination not to
+  exist and rejected rewritten PR history with **stale info**.
+  
+  For an unconfigured URL remote without a cached PR head, inspect the upstream
+  with `git ls-remote --refs` before the initial push. Retain the observed tip
+  through the force confirmation and supply an explicit lease on retry. The
+  confirmation authorizes replacing that tip, while a later remote change still
+  rejects the update. Distinguish a missing branch from an inspection failure and
+  leave tracking refs and `FETCH_HEAD` alone.
+  
+  Carry explicit cached PR leases through the same retry state, so a background
+  cache refresh cannot silently change an already prepared expectation. Keep
+  Git's ordinary tracking-based lease behavior for named remotes, and retain
+  unfinished-history validation and the one-retry limit.
+  
+  Add isolated regressions for URL-backed branches, renamed upstreams, remote
+  changes during confirmation, missing branches, transport errors, and cached
+  lease changes. Update `README.md` and `spec.md` with the retry behavior.
+- <csr-id-644352c2e0dfd7fcf3d133b05bb2679b7a04e2e7/> retain active reviews when ordinary pins are removed
+  Travelling below a detached review could leave its only visible anchor in an
+  ordinary pin. Removing that pin hid the review while its resources remained
+  active, and review mode deliberately discarded the operation's undo history.
+  The user could then neither recover the pin nor reach the review to finish or
+  cancel it.
+  
+  Give each review a protected `refs/worktree/tix/review/roots/N` reference that
+  follows rewrites and retains the review commit in history independently of
+  ordinary pins. Remove it atomically with the other review resources when
+  finishing, cancelling, or dropping the review. The existing travel cleanup can
+  now remove redundant pins at the review root. CLI travel recognizes the same
+  review roots and their protected departure anchors.
+  
+  Allow pin-only operations through the review undo queue, since they preserve
+  `HEAD`, the index, and the worktree. Other edits during active reviews retain
+  their existing undo restrictions. Regression tests cover returning to finish or
+  cancel after unpinning, undo/redo after reopening, dirty review data, deletion
+  of the last successor, blocked activation, rewrite tracking, and resource
+  cleanup. Synchronize `spec.md` with these ownership and undo rules.
+- <csr-id-6259116e55dc6d72d67c5e8e8943c53088432137/> exclude textconv output from diff stats
+  Textconv can expand a small change into many displayed lines. Whole-commit
+  diff summaries counted those converted buffers, inflating their statistics
+  relative to the original content and the changes panes. Even Git-form resource
+  caches treated binary data as text whenever their driver had a textconv command.
+  
+  Remove textconv commands from stats-only pipelines while retaining the other
+  driver settings, attributes, clean filters, and binary detection. Use these
+  pipelines for changes-pane counts, commit-editor stats, and worktree-picker base
+  stats. Whole-commit summaries reuse cached raw counts or compute them through
+  the same path when uncached. Keep textconv in displayed patches, external diff
+  preparation, and pager input; remove the redundant counting of displayed buffers.
+  
+  The read-only regression fixture includes a converter that doubles text lines,
+  a binary-to-text converter, and staged and unstaged changes. Assert parity with
+  Git's `--no-textconv --numstat`, cached and uncached commit summaries, preserved
+  converted patch content, and worktree-picker base totals. The regression failed
+  before the implementation change. Update `spec.md` with the counting policy.
+- <csr-id-1e59b02875aa15e590c87ccc1d8544cf1a4446a3/> allow discarding files during conflict resolution
+  The Worktree actions menu already offered `a d` for a conflicted path, and
+  the discard backend already restored it from `HEAD`. During a materialized
+  time-travel conflict or paused todo rebase, however, the event-loop action
+  guard rejected the shared delete/discard action before it reached that backend.
+  
+  Allow that action when a changes pane has focus. Worktree focus discards the
+  selected path; Tree focus has no delete action, and history deletion remains
+  blocked while resolving conflicts. Reuse the existing literal-path restore
+  to replace the path in both the index and worktree with its entry in `HEAD`.
+  The pending operation, commit, and unrelated staged paths remain intact.
+  Keep discard explicitly blocked while a conflict is still an in-memory preview,
+  so accepting checkout remains the boundary for modifying the original worktree.
+  
+  Extend regression coverage for the event-loop guard, command-menu dispatch
+  with and without a saved continuation, and restoration of both Git and Tix
+  materialized conflicts. The guard regression failed before the implementation
+  change. Keep `spec.md` synchronized with the available resolution action.
+- <csr-id-e46cca07b6df12a3d0f300fbfbba36683e897416/> retain patch approval while lazy rebase is pending
+  Lazy reparenting retains a commit's patch header and source tree, but the
+  display reader rejected every pending rebase before validating that identity.
+  An approved patch therefore lost its `✨` marker until travel replayed it,
+  even though the diff still showed its original changes.
+  
+  Validate displayed patch identities against the recorded original parent, or
+  the recorded merge source's first parent, and the retained result tree.
+  Pending signatures do not change patch identity. Reuse this validation for
+  the TUI, `tix show`, and initial and continuation rebase todos, while keeping
+  approval mutations restricted to finalized commits. Replay still refreshes
+  the identity, so changed patches do not inherit the source's approval.
+  
+  Keep the normal `✨` glyph and the existing pending commit disk color.
+  Monochrome emoji presentation depends on terminal and font support, and no
+  additional gutter marker is needed. Update `spec.md` and the todo legend.
+  
+  Regression coverage includes retained and mismatched source trees, pending
+  roots and signatures, ordinary and octopus merge replay through garbage
+  collection, all display paths, and blocked approval mutations while pending.
+  The lazy-rebase regression failed before the implementation changed.
+- <csr-id-9433ee38386b4b32a66e25caa25daf0149dfbcfe/> expose orphaned review-return pins for removal
+  The `gitbutler.no-vbtoml` worktree retained
+  `refs/worktree/tix/pins/review/1` at `9516e2c` after its review ref was gone.
+  The pin kept that hidden commit in history as a base row, yet decorations
+  unconditionally suppressed every review-return pin. Unhiding all history
+  could not reveal it, and the existing unpin action could not remove it.
+  The earlier forkpoint fix corrected rebase eligibility without resolving
+  this invisible retained resource.
+  
+  Share the removable-pin query between decorations and explicit pin removal.
+  A numbered review-return pin without a matching active review ref now
+  receives the normal blue `📌` marker and can be removed through `a i`,
+  including on hidden boundaries. Preserve active review return pins and
+  the HEAD pin. Do not automatically discard pins or consume review-return
+  pins during ordinary travel.
+  
+  Update `spec.md` and cover hidden-base rendering, orphan removal as one
+  undoable ref change, unchanged HEAD, and protection of active review pins.
+  The rebuilt CLI displays `9516e2c quytlxn 📌` in the reported worktree;
+  its pin and history were left untouched.
+- <csr-id-2a253c97987f7e7eda9b7968056d7f1de71b65c1/> ignore hidden ancestor pins when deriving rebase bases
+  The `gitbutler.no-vbtoml` worktree retains a review-return pin at `9516e2c`,
+  below its actual stack base `c50a265`. Both commits intentionally appear in
+  hidden history, but Tix treated every displayed hidden row as an editable
+  fork point. This made `tix rebase todo --update-base` reject a linear stack
+  as ambiguous and offered an empty rebase at the unrelated return pin.
+  
+  Only hidden rows reached directly from editable history qualify as rebase
+  bases when visible commits exist. Keep the existing empty-stack behavior
+  for hidden-only views, and keep all pinned rows available for inspection.
+  The shared eligibility rule applies to both CLI todo discovery and TUI
+  rebase actions, including forked stacks with multiple leaves.
+  
+  Update `spec.md` and add app and disposable-repository regressions for
+  hidden ancestor and descendant pins, ordinary todos, update-base targets,
+  and preservation of the review return pin. The repository regression fails
+  with the prior implementation's multiple-fork-points diagnostic.
+- <csr-id-0f2a155c007ed2b82bfb309affc74db9408b280d/> draw graphics without native pixel-size queries
+  Tix already streams its graph images with quiet, chunked `t=d` transfers,
+  but enables graphics only when `crossterm` can report the cell's pixel size.
+  Its Windows backend always returns `Unsupported`, so compatible terminals
+  such as Rustty never receive any graph images.
+  
+  Use a bounded 32x64 raster when the native pixel-size query is unsupported.
+  Existing `c=1,r=1` placements let the terminal scale each tile to its actual
+  cell dimensions without introducing query replies into keyboard input.
+  Reported pixel dimensions still take precedence; invalid dimensions and
+  other I/O errors retain the text fallback.
+  
+  Update `spec.md` and cover fallback streaming, one-cell placement, native
+  geometry, and invalid query results. All 23 Kitty backend tests pass. An
+  isolated Windows ConPTY check renders eight graph images through Rustty's
+  software backend with the release build, where the prior tix emitted none.
+- <csr-id-a13a71ae62ae90d5bee8e2e79c322d416bf2c126/> speed up rasterization of crossing gaps
+  Mouse hovering in dense graphical history spends most of its CPU time
+  rasterizing tiles. Crossing-gap membership repeatedly recalculated segment
+  geometry and called `hypot` for every candidate pixel; the supplied profile
+  attributed 37% of raster time to those checks.
+  
+  Prepare each gap's direction, squared length, and squared clearance once per
+  tile, then compare squared distances in the pixel loop. Retain the original
+  `hypot` comparison within a narrow floating-point boundary interval: squaring
+  alone can otherwise erase a visible pixel when the original distance rounds
+  exactly onto the clearance. Preserve the existing curve geometry, antialiasing,
+  and tile-update policy.
+  
+  The final implementation produces identical bytes for 31,672 comparison images,
+  including a sweep of cell sizes and crossing boundaries. Optimized ARM64
+  microbenchmarks reduce dense-tile raster time by 9–19%, with the rounding
+  fallback enabled. These measurements cover rasterization, not live hover latency.
+- <csr-id-e917e1d45a2c96765739a62baebb28aa2766e66f/> restore the terminal on termination signals
+  Direct termination signals previously stopped standalone `tix` without running
+  terminal cleanup, while `gix tix` could remain idle despite the host's interrupt
+  flag. Both left the interactive frame, raw input, or Kitty graphics behind.
+  
+  Install the shared `gix` interrupt handler for standalone commands and observe
+  it throughout the UI. Bound idle and nested input waits to 250 ms, route signal
+  exit through normal pending-reference journaling, and restore terminal modes
+  and owned images. Feed shared cancellation into history, graph refresh, status,
+  line-count batches, worktree creation, and fetch operations. Recover a removed
+  worktree before exit bookkeeping, and preserve private iterator cancellation
+  flags whose drop behavior must not alter process-wide interruption.
+  
+  External programs retain the terminal until they return. Consume their
+  foreground `SIGINT` so cancelling an editor or pager returns to the UI, while
+  `SIGTERM`, `SIGHUP`, and `SIGQUIT` remain shutdown requests and reject editor
+  contents. Stop grouped remote deletions after interruption, and keep signals
+  received during pager acknowledgement pending. Repeated signals retain the
+  host's forced-termination policy; blocking operations can still delay cleanup.
+  
+  Include the generated `Cargo.lock` dependency edge with its manifest change
+  to keep this commit buildable with `--locked`.
+- <csr-id-39ace9b7e16e733a1088132078a7b291417da0bb/> preserve established first-parent route colors
+  Petal's graphical history around `f2b42b2` exposes a color ownership problem:
+  a side route can reserve an ancestor before the original first-parent chain
+  reaches it. Keeping the reserved lane's color then recolors the original trunk,
+  which changes color repeatedly even though its ancestry continues unchanged.
+  
+  Give each new tip and secondary-parent route a priority younger than all active
+  routes. First parents inherit their route's priority and color. When first-parent
+  routes converge, the older route owns the shared tail even if a younger route
+  reserved that ancestor first. Secondary-parent links never displace an existing
+  owner. Keep priority independent of lane position and palette reuse, and retain
+  it in graph checkpoints so scrolling reconstructs the same ownership.
+  
+  Incoming branches keep their colors until they meet. Order graphical edges by
+  route priority so shared stroke interiors use the owner's color. Treat all pixel
+  centers inside a stroke equally for this choice: thin strokes need the same
+  ownership rule even when antialiasing never makes them fully opaque. Leave
+  stroke coverage unchanged and retain crossing gaps for unrelated routes.
+  
+  Keep the existing least-used palette allocation and text graph layout. No branch
+  name is special: in the normal HEAD view, the original route retains its
+  first-parent chain. Update the graphical history specification with this rule.
+  
+  Regression tests cover an early side-route arrival, an older route on the right
+  with a reused smaller palette index on its left, fresh-tip palette reuse, and a
+  takeover after a scrolling checkpoint. Pixel checks at four cell sizes preserve
+  incoming branch colors and verify shared-tail ownership across the row boundary.
+  All three new regressions fail before the change.
+- <csr-id-886a665f49a1d4a9c0c7746a2b48d33f88f70244/> reduce graphical scrolling overhead
+  Scrolling dense Git history spends time rasterizing rounded routes, managing
+  Kitty images, and formatting placement commands into many small stdout writes.
+  Releasing displaced placements at the start of a draw also made their images
+  eligible for eviction before later cells in that same frame could reuse them.
+  
+  Cull raster-only segments outside the cell, and skip pixels outside each route's
+  stroke and antialias bounds. Keep complete routes for crossing detection and
+  preserve route indexes, coverage, colors, and gaps. Delay cache trimming until
+  the completed frame has counted every placement, retaining the existing final
+  cache bound. Collect placement commands and their cursor save/restore sequence
+  into one local buffer and send it with one `write_all`.
+  
+  The buffer exists only while drawing, preserving cleanup and panic restoration
+  ordering. The image cache may temporarily contain old and new frame variants;
+  the completed frame still retains at most the larger of 1,024 images and its
+  visible variants. Update `spec.md` and cover subpixel bounds, crossing/color
+  indexes, within-frame image reuse, and placement-write batching.
+- <csr-id-334e8091efff61f361e8e789448b120bc415a76a/> avoid blob diffs for submodule tree changes
+  Opening history in a repository such as `grix`, whose latest commit adds
+  `vendor/git` as a submodule, failed while counting changed lines with
+  `Can only diff blobs and links, not Commit`. Gitlinks refer to commits
+  which need not exist in the superproject's object database.
+  
+  Reuse the staged-status submodule check when constructing tree changes.
+  Keep those paths visible without file diffs or line counts, checking both
+  sides of modifications and rewrites so type changes remain safe too.
+  
+  Cover additions, updates, deletions, and both file/submodule type-change
+  directions in an isolated fixture with absent gitlink targets. Verify the
+  history worker pool, commit-editor line counts, and file-diff diagnostic.
+  Synchronize the behavior in `gix-tix/spec.md`.
+- <csr-id-50a1c9cc6487e9742a0d84eacf55a4a499a430fd/> reveal changes for actions with hidden diff data
+  Hiding the changes panes clears the diff caches used to advertise HEAD
+  operations, which made `spill` disappear even for an otherwise editable HEAD.
+  Worktree operations could also disappear in Tree-only mode, or consult its
+  unwatched status cache.
+  
+  Treat missing diff data as unknown availability for otherwise eligible
+  `amend`, `spill`, `Split`, `sTash`, and `finish-review` actions. Current loaded
+  data still hides inapplicable operations, while known conflicts, worktree
+  availability, HEAD selection, and existing stash state retain their restrictions.
+  
+  Invoking these actions, `unsTash`, `new`, or `neW-below` reveals Tree + Worktree
+  without changing focus or the operation's path scope. Existing operation
+  preflight and no-op handling remain authoritative. Update `spec.md` and cover
+  hidden panes, unwatched cached status, clean data, saved stashes, review completion,
+  conflicts, bare repositories, and non-HEAD selections in the UI regression test.
+- <csr-id-1ceda380eb567103e7d3ec2889dab3d8b851c9f7/> present graphical frames atomically
+  Kitty graph redraws wrote image deletions, text changes and replacement
+  placements without telling the terminal where a frame ended. Rustty could
+  therefore present partially dismantled graphs while navigation was still
+  sending the replacement frame, even though it already supports synchronized
+  output.
+  
+  Wrap graphical backend draws in Crossterm's synchronized-update API. Image
+  uploads, cache eviction, placement changes and text now share one presentation
+  boundary, including redraws after cell-pixel geometry changes. End the update
+  on returned drawing errors and reset synchronization in panic restoration
+  before releasing process-owned images. Keep unsupported-terminal text output
+  on its existing path.
+  
+  The 16 focused Kitty backend tests pass, including mixed-frame boundaries,
+  geometry changes, injected upload failures and isolated panic restoration.
+  This change covers backend draws; terminal autoresize clearing before drawing
+  retains its existing behavior.
+- <csr-id-b463a051047c9c099fca3164a10a78a63f4e8f52/> keep graphical route colors stable across lanes
+  Kitty graph edges inherited their screen cell's foreground, so one route
+  changed color whenever it crossed columns and unrelated routes shared the
+  same color at crossings. Carry palette identities with pending ancestry lanes
+  and graph checkpoints instead. First-parent continuations retain their color;
+  new tips and side parents use available colors, balancing reuse when all eight
+  colors are occupied. Joining branches retain their own color up to the
+  junction, where the established route keeps the shared tail.
+  
+  Encode colors with each graphical edge and primitive so tile caching, ref-tree
+  connector rows, and inserted boundary markers preserve route identity. Render
+  crossing routes independently while retaining marker/signature foregrounds,
+  DIM styling, and the thicker cyan topological previews. Text graph styling and
+  navigation behavior are unchanged.
+  
+  Update `gix-tix/spec.md` and cover lane shifts, first-parent continuity, joins,
+  checkpoint restoration, palette exhaustion, ref-tree connectors, color
+  encoding, crossings, marker colors, and highlighting. Validation: the full
+  `gix-tix` test suite, crate build, formatting, and Clippy with the pre-existing
+  `collapsible_if` lint allowed; generated raster previews were also inspected.
+- <csr-id-83b0c372f7ea72f401797bb17af7f259b628bf30/> keep graph routes orthogonal and crossings distinct
+  Full-row curves made the commit graph look wavy, while coincident paths could
+  look like connections between unrelated commits. Route edges along straight
+  horizontal and vertical runs and round only the small corners between them.
+  
+  Assign separate heights to unrelated horizontal runs and use a short detour
+  where vertical runs would otherwise coincide, including swapped lanes and
+  paths passing the current commit. Give crossings a consistent vertical
+  underpass, including incoming node stems, so each edge remains traceable.
+  Ref-tree corner tiles use the same local rounding.
+  
+  Cover straight runs, real lane swaps, crossing gaps, and neighboring tile
+  continuity with rendering tests. Validate with the `gix-tix` test suite and
+  inspect rasterized examples at terminal-cell dimensions.
+- <csr-id-61728cd67d03ddd9ec8779bc4cdf70ea9737395e/> reuse graph placements while scrolling
+  Wide commit graphs replaced thousands of cell-sized Kitty placements while
+  scrolling, even when those same image placements were needed elsewhere in the
+  next draw. This doubled protocol work for terminal emulators and made large
+  graphs noticeably slower.
+  
+  Keep placement IDs independent of screen coordinates and reuse displaced
+  placements of the same image at their new cells. Delete only unmatched uses
+  and recycle their IDs after deletion. Pending visible uses protect their images
+  from cache eviction; evicting an image also releases its queued placement IDs.
+  ID exhaustion preserves readable text, and resize/error/exit cleanup still
+  releases all images owned by this Tix instance.
+  
+  The original swap regression fails before this change. All 14 focused Kitty
+  backend tests pass, including a 6,400-cell scroll, eviction, overlays, resize,
+  ID recycling/exhaustion and an interrupted upload with pending reused images.
+  The release CLI also passed paired captures of 150 down keys in an isolated
+  Linux-repository mirror: all 151 graph redraws had identical pixels and cell
+  positions, while deletion commands fell from 58,848 to 12,049. Placements and
+  uploads stayed identical, and captured output fell from 8.39 MB to 6.33 MB.
+  These are protocol-volume measurements, not end-to-end latency claims.
+- <csr-id-82220093d2fac4dbe59ac39d8f620fc3d4b1f568/> associate stashes with stable change identities
+  Commit-hash stash associations become obsolete when an ancestor is rewritten.
+  Even with serialized Tix operations, an external reword cannot move those
+  references. Name new stash references with the full reverse-hex change ID so
+  identity-preserving rewrites leave the association untouched. External rewrites
+  retain it when they preserve an existing `change-id` header.
+  
+  Use the loaded change IDs for stash markers and check the default Tix view for
+  duplicate versions only when restoration finds a stash. Ambiguous automatic
+  restoration retains the stash and points to explicit recovery. Listing reports
+  available, ambiguous, orphaned, and unassociated entries; older hash-named
+  references stay recoverable without migration.
+  
+  Move associations atomically when changes are combined, refusing dropped
+  stashed commits, ambiguous destinations, and collisions with other saved state.
+  Keep the exact departure commit separate from the stable identity so accepting
+  a prepared replay cannot stash changes from a different checkout.
+  
+  All 804 Tix tests pass with `sha1,sha256`, including external and ancestor
+  rewords, ambiguous restoration, squash preservation, and both hash kinds.
+  Clippy with warnings denied, formatting, and the debug build pass. The new
+  `tix stash list` also exposes the original saved object under its old reference.
+- <csr-id-305c36edec554769915c93a55453ba0beb428824/> serialize stash creation with history rewrites
+  A stash save could overlap a Tix reword of its parent: the rewrite scanned
+  stash references before the save published its association, leaving the
+  saved state attached to an obsolete commit hash and invisible in history.
+  
+  Use a common-directory mutation lock across Tix stash saves and restores,
+  rewrite publication, travel checkouts, and undo/rollback. Nested work in one
+  operation shares the guard; competing threads and worktrees fail before
+  changing state. Release the lock when the operation returns and retain no
+  repository in the thread-local bookkeeping.
+  
+  The regression reproduced stashing despite a competing mutation before the
+  fix. It now verifies both worktrees refuse saves and rewrites and keep local
+  state intact; a second regression checks nested guard lifetime. All 796 Tix
+  library tests pass, including the macOS watcher tests outside the sandbox.
+- <csr-id-5564b0abd2f8469c5852ba94901086049e1f4408/> include all commits in rebase todos with ancestor pins
+  Ancestor pins add traversal tips, so tied committer timestamps can emit a
+  pinned ancestor before its descendants. CLI todo preparation used that raw
+  order to discover hidden-base descendants, exporting only the oldest commit
+  from otherwise complete stacks and leaving `HEAD` outside the editable scope.
+  
+  Finalize loaded history with the TUI's existing topological lane computation
+  before deriving the scope. This fixes ordinary todos, `--update-base`, and
+  the shared `--edit-and-apply` preparation path.
+  
+  Cover a pinned ancestor with three equal-timestamp commits, asserting the
+  complete scope, replay order, and checkout tip for both base modes. Record
+  the scope invariant in `spec.md`.
+- <csr-id-1e2a058aab693e8e4152d03630cefb845586c339/> preserve other refs when creating on a hidden base
+  Creating the first visible commit reused the hidden parent-to-child rewrite map for every mutable ref at that base. This advanced unrelated branches and direct pins, and could reset an unrelated worktree index.
+  
+  Use explicit ref destinations for hidden-base insertion so only the ref selected by `HEAD` advances, or detached `HEAD` itself. Apply those destinations to AutoMerge inputs and worktree updates as well. Preserve ordinary visible-descendant replay and the existing behavior when creating an unborn branch.
+  
+  Cover ordinary and empty creation, inferred hidden bases in `tix new`, detached heads, late refs, linked worktree staging, descendant replay, AutoMerge inputs, and undo/redo. Update `spec.md` with the same behavior.
+- <csr-id-6d4fe49beb6cd4cc1a844fccbfddb1c94e64eb11/> show worktree changes alongside status warnings
+  A tracked path with an unresolved clean filter could hide the whole
+  worktree pane, including unrelated edits. Keep successful rows and
+  show the number of failed entries and the first diagnostic. An
+  incomplete scan cannot establish a clean worktree.
+  
+  Refresh warnings along with their paths on incremental updates.
+  A known change is enough to mark a picker entry dirty. Edits still
+  require a complete scan.
+- <csr-id-8264ecef2c8b77fbfcfb918854a6ad9743960972/> preserve carriage returns in pager diffs
+  A CRLF-only edit needs to reach the configured pager with both line
+  endings intact. Splitting the rendered hunk with `ByteSlice::lines()`
+  discarded the carriage return before the pager writer added LF.
+  
+  Remove only the LF separator when storing rendered lines. Exercise an
+  index-to-worktree CRLF-to-LF edit through pager preparation and assert
+  that the streamed hunk retains the removed carriage return.
+- <csr-id-bab4547e5c999360df44ae183b349e0db8fcc855/> preserve indented autosquash markers
+  The native `tests@linux-x86_64` job failed
+  `fixup_message_modes_preserve_and_replace_raw_bytes` after the commit
+  summary began preserving leading indentation for Git-compatible display.
+  Tix then copied a whole indented `amend!` message into the target,
+  including the marker, instead of using only the replacement body.
+  
+  Trim leading whitespace in the subject shared by todo generation and
+  folding. Keep slicing the replacement body from the original bytes.
+  Exercise indented subjects and markers with the existing autosquash
+  test, and keep this fix before the summary change so both revisions
+  pass independently.
+  
+  Validated with the 303 Tix edit tests.
+- <csr-id-5e1c01c5e5b82ada68057565db1b3e5f3c9aeef5/> avoid symlink probes during incremental status
+  The incremental changes pane matches refreshed paths against cached
+  rows using `core.ignoreCase`. Looking up all filesystem capabilities
+  for this setting can create a temporary symlink, whose removal
+  schedules another refresh.
+  
+  Read the case setting directly in `update_worktree_changes`. The
+  regression exercises a scoped refresh under a configuration filter
+  and checks that the worktree directory's timestamp does not change.
+  
+  Port of 3f2e561 from `tix-improvements` to this branch's incremental
+  status path.
+
+### Performance
+
+- <csr-id-3cfd54c12ec00922ae1a218787a73bc7bb4690c8/> stop polling the idle Unix terminal
+  A macOS profile of an idle Tix session showed that the main loop woke
+  every 250 ms even without terminal input or a frame to draw. Most
+  samples on the main thread came from resolving the current directory
+  and checking the worktree for removal.
+  
+  On Unix, wait for terminal readiness, resize or shutdown signals,
+  repository notifications, or a scheduled deadline. Keep Crossterm
+  as the input decoder. Resolve the CWD when the loop wakes and watch
+  that path non-recursively so an idle session can recover when its
+  working directory is deleted or replaced.
+  
+  A PTY regression exercises removal and recreation of an ignored
+  working directory while Tix waits without terminal input.
+  
+  The Linux ARM64 `tests` job and local macOS reproduced a PTY hangup
+  without `SIGHUP` on released Crossterm. Its Unix event reader retries
+  EOF indefinitely. The reactive wait already sees closed or failed TTY
+  readiness, so report that as an input error and run normal teardown
+  before calling the event decoder again. No Crossterm override is needed
+  for the idle hangup regression.
+  
+  The focused PTY test passed after the change. The macOS terminal
+  lifecycle suite passed all 24 active tests.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 154 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 117 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3486 from GitoxideLabs/dependabot/cargo/cargo-ebce199e3e ([`eb9d228`](https://github.com/GitoxideLabs/gitoxide/commit/eb9d22836f4d6b434042428eaf102faceb452c2c))
+  - Merge pull request #3490 from GitoxideLabs/remove-tix-test ([`70bd19e`](https://github.com/GitoxideLabs/gitoxide/commit/70bd19e70470cec81542c6597349ead1257401ad))
+  - Replace flaky Tix graphics probe test ([`f4b4df5`](https://github.com/GitoxideLabs/gitoxide/commit/f4b4df55287e904f52102040266133455fe4f46f))
+  - Merge pull request #3488 from EliahKagan/claude/run-ci/structural-diff-long-lines ([`a1bc86f`](https://github.com/GitoxideLabs/gitoxide/commit/a1bc86ff30f49adfd1379a5da78ec02143e2fb55))
+  - Merge pull request #3485 from EliahKagan/claude/tix-unique-editor-filenames ([`e79c120`](https://github.com/GitoxideLabs/gitoxide/commit/e79c12028e65969d2832fb31c71cba3897f62bbe))
+  - Document the `source` parameter of `indentation()` in `gix-tix` ([`e6927b8`](https://github.com/GitoxideLabs/gitoxide/commit/e6927b870f64b79590c3da0eea7b8a648f47f4e9))
+  - Avoid quadratic cost of long lines in structural diffs ([`43e8a1f`](https://github.com/GitoxideLabs/gitoxide/commit/43e8a1f10c525f18e95dd6962d4d046e34daa430))
+  - Give each `tix` editor document its own file name ([`cafb1a3`](https://github.com/GitoxideLabs/gitoxide/commit/cafb1a353a4ce42c350daabf596ee0ee3f424403))
+  - Merge pull request #3484 from EliahKagan/claude/run-ci/structural-diff-refused-files ([`a41966e`](https://github.com/GitoxideLabs/gitoxide/commit/a41966e76e58afdb9b849099ab586d902203ffa5))
+  - Bump the cargo group across 1 directory with 35 updates ([`d2651ef`](https://github.com/GitoxideLabs/gitoxide/commit/d2651ef1ee58d8fc71094d53be8a6db44c47a7a6))
+  - Keep files without an outline when hiding modifications ([`7a3a5ff`](https://github.com/GitoxideLabs/gitoxide/commit/7a3a5ff3bfa9a998dbda2d7f3666438fac3e02e6))
+  - Allow some wide whitespace in Python in structural diffs ([`fd39af5`](https://github.com/GitoxideLabs/gitoxide/commit/fd39af5d2f86241018f2dfe26ec518c22e04ebd7))
+  - Merge pull request #3480 from EliahKagan/claude/run-ci/structural-diff-nesting-crashes ([`f14e8ba`](https://github.com/GitoxideLabs/gitoxide/commit/f14e8bad87e6369b624d79be8a269a9bb0b3ce7d))
+  - Avoid crashes on deeply indented Python in structural diffs ([`7a256fa`](https://github.com/GitoxideLabs/gitoxide/commit/7a256fac39580a645a72b95f0d016259da528515))
+  - Avoid stack overflows on nested code in structural diffs ([`eab76a1`](https://github.com/GitoxideLabs/gitoxide/commit/eab76a10ed4fbd6de7077a339a9027b5f9be8dbb))
+  - Merge pull request #3478 from EliahKagan/claude/run-ci/tree-sitter-md-nested-markdown ([`3709845`](https://github.com/GitoxideLabs/gitoxide/commit/37098451378702ad8bc7853a34ee4a0816fc1c96))
+  - Avoid crashes on Markdown in structural diffs ([`a4413d4`](https://github.com/GitoxideLabs/gitoxide/commit/a4413d461faefcd0963c9abaeac74862541f88b3))
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Use repository path accessors for Tix operations and shared state ([`701c70a`](https://github.com/GitoxideLabs/gitoxide/commit/701c70afcb1c0186301e6879c6a17dcffa0c3abe))
+  - Merge pull request #3449 from GitoxideLabs/fix-curl-redirect ([`2df43bb`](https://github.com/GitoxideLabs/gitoxide/commit/2df43bb25904906a7a691a028e069637e41b1e26))
+  - Define `tix` through its workflow and lasting guarantees ([`bb5f0df`](https://github.com/GitoxideLabs/gitoxide/commit/bb5f0dfc87be6d94f056554b08a18daf49d0431f))
+  - Exercise terminal hangup in the built-in diff ([`001d059`](https://github.com/GitoxideLabs/gitoxide/commit/001d059acade59e7c2830893f0f242b627673023))
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Honor repository sync policy when writing the index ([`876da30`](https://github.com/GitoxideLabs/gitoxide/commit/876da30511adb840c5533e4dea68b01527d75656))
+  - Merge pull request #3436 from krlvi/fix-config-flush ([`08d70db`](https://github.com/GitoxideLabs/gitoxide/commit/08d70db7730e3424fed44ea52744a446133bd4d5))
+  - Check close before replacing the PR cache ([`5baf898`](https://github.com/GitoxideLabs/gitoxide/commit/5baf898973e47e99b28b41279be249081de2cb97))
+  - Merge pull request #3410 from yuxino/fix-rustdoc-redundant-monitor-links ([`4ef6b6f`](https://github.com/GitoxideLabs/gitoxide/commit/4ef6b6f18fa2210e5474b60625531c6784b1557a))
+  - Fix Clippy warnings from Rust 1.101 ([`53fba1b`](https://github.com/GitoxideLabs/gitoxide/commit/53fba1b0584364155257042b97630be2542e0111))
+  - Merge pull request #3400 from GitoxideLabs/worktree-notification-batching ([`20e23e8`](https://github.com/GitoxideLabs/gitoxide/commit/20e23e8a7f85d604fd43f307c2907e7e6c2d1846))
+  - Merge pull request #3376 from GitoxideLabs/ein-organise-fix ([`5bfba9e`](https://github.com/GitoxideLabs/gitoxide/commit/5bfba9e7ba5f4436f4b269a409d5a7187c02884f))
+  - Match a linked worktree path to its branch with `wt match` ([`387a97b`](https://github.com/GitoxideLabs/gitoxide/commit/387a97b553386ec56a650665932043ec35ec2f3b))
+  - Merge pull request #3041 from GitoxideLabs/tix-improvements ([`dae14be`](https://github.com/GitoxideLabs/gitoxide/commit/dae14be98aa55c9df3c15faa99087fc93490cbf5))
+  - Allow pushes above already published pending history ([`45fb066`](https://github.com/GitoxideLabs/gitoxide/commit/45fb0667a8ba9d33fae961985a1114d93a42ea86))
+  - Scope direct edit checks to affected commits and their parents ([`91dc257`](https://github.com/GitoxideLabs/gitoxide/commit/91dc2578e43f966495fd292c2919b1581e91b7a9))
+  - Stop polling the idle Unix terminal ([`3cfd54c`](https://github.com/GitoxideLabs/gitoxide/commit/3cfd54c12ec00922ae1a218787a73bc7bb4690c8))
+  - Log causes of worktree status failures ([`60a313f`](https://github.com/GitoxideLabs/gitoxide/commit/60a313fa93dfcdafc338e2966183284531753948))
+  - Allow rewording above untouched pending history ([`2712c1a`](https://github.com/GitoxideLabs/gitoxide/commit/2712c1a6b8864da4758b5d7a08f7404c585e1d5a))
+  - Reopen changes safely for externally saved rebases ([`51500ee`](https://github.com/GitoxideLabs/gitoxide/commit/51500ee27dc9c27d1e4671316a23f32a1809807d))
+  - List both travel modes in the command menu ([`49e3391`](https://github.com/GitoxideLabs/gitoxide/commit/49e3391afaebb6a3153b201266c7a489b99056ed))
+  - Expose commit deletion on the CLI ([`e6e9549`](https://github.com/GitoxideLabs/gitoxide/commit/e6e95496bd413899aa97eb7f23035719c47783ca))
+  - Expose review start and finish on the CLI ([`65f1eae`](https://github.com/GitoxideLabs/gitoxide/commit/65f1eaecf77f2a197acb9813ba1c9b6ddc9e2a6e))
+  - Keep history open when a hidden branch disappears ([`b2d0a8d`](https://github.com/GitoxideLabs/gitoxide/commit/b2d0a8d8ec5247956b9d2ec78c18dc9f28dc1495))
+  - Tint hidden bases with available updates ([`43778a2`](https://github.com/GitoxideLabs/gitoxide/commit/43778a28c780c22b92bc46036bd16a4e317196cf))
+  - Erase commits while preserving descendant trees ([`67cb6d1`](https://github.com/GitoxideLabs/gitoxide/commit/67cb6d1c63be29d5dd4810c11828ea727fa75f86))
+  - Allow rewording checkout history without pins ([`d352c7a`](https://github.com/GitoxideLabs/gitoxide/commit/d352c7a57e8480c571945735d24b1c233225e551))
+  - Prefer staged changes when stashing manually ([`1f8ecde`](https://github.com/GitoxideLabs/gitoxide/commit/1f8ecded109be25567d833b35ee4b570e9090dd5))
+  - Overlay a large Kitty pin on pinned commits ([`b482f61`](https://github.com/GitoxideLabs/gitoxide/commit/b482f619289290ab4ebfe7ed3c25177fa1ce696e))
+  - Keep distinct model trailer suggestions ([`9520e14`](https://github.com/GitoxideLabs/gitoxide/commit/9520e14659a0bf077724aa02fa30b9f040c87fe8))
+  - Make red and green structural diff backgrounds clearer ([`609bc4b`](https://github.com/GitoxideLabs/gitoxide/commit/609bc4b27c5a5078fe13dc2b83b828251efaf85d))
+  - Show aggregate structural diff line counts ([`decb1fb`](https://github.com/GitoxideLabs/gitoxide/commit/decb1fb9d053d3ba0d61e63368a8f6057f16b2dd))
+  - Select change pane roots and open whole diffs ([`5accfd9`](https://github.com/GitoxideLabs/gitoxide/commit/5accfd9660083ffbe15ac9d91c66aefa6a3273ce))
+  - Support Python structural diffs ([`0e33b7d`](https://github.com/GitoxideLabs/gitoxide/commit/0e33b7d505beaadf028417fc6aadb7cf6f6b8b90))
+  - Restore change workers for external merge conflicts ([`9239150`](https://github.com/GitoxideLabs/gitoxide/commit/9239150321a819bd820e93cca109fe4ce8f596bf))
+  - Hide modifications in structural diffs ([`ec7019a`](https://github.com/GitoxideLabs/gitoxide/commit/ec7019a83161ecc87a7be58798bd120c109e0619))
+  - Soften structural diff colors and emphasize names ([`156654a`](https://github.com/GitoxideLabs/gitoxide/commit/156654a80cfe08a543bc411acf999c3ab6d9916d))
+  - Group structural diff shortcuts under prefixes ([`abe3ca0`](https://github.com/GitoxideLabs/gitoxide/commit/abe3ca07270afbf62e0cfc519868b8d2800095b0))
+  - Toggle stronger structural diff colors ([`d38ed31`](https://github.com/GitoxideLabs/gitoxide/commit/d38ed315e04110c2f6677f0ce7de424f9f104076))
+  - Focus Rust signatures on changed parameters ([`f220e25`](https://github.com/GitoxideLabs/gitoxide/commit/f220e25bef8709f663b030529a0e98b2d6b1e13e))
+  - Offer compact structural signatures and plain word fragments ([`888873c`](https://github.com/GitoxideLabs/gitoxide/commit/888873cfb0910eb8317e91f89859d9be1f32cca1))
+  - Color directory diffstats on hover ([`677f10c`](https://github.com/GitoxideLabs/gitoxide/commit/677f10c48c0a2732f1ab807e92b49edb1904d88d))
+  - Fit structural file tree names and diffstats ([`c55914a`](https://github.com/GitoxideLabs/gitoxide/commit/c55914af2db6078b4415a3902b50066cc2a57145))
+  - Draw compact file trees with Kitty graphics ([`e73a6f5`](https://github.com/GitoxideLabs/gitoxide/commit/e73a6f5f5b5d3cce7df52f7b0891cbba8c39b93f))
+  - Show line diffstats in structural file trees ([`4f5de0a`](https://github.com/GitoxideLabs/gitoxide/commit/4f5de0a8a5d2382ea975ec213f1f34d439882c46))
+  - Start structural diffs with zero context ([`6393f41`](https://github.com/GitoxideLabs/gitoxide/commit/6393f418bc308cd60cc18ffd68d514c2df781e95))
+  - Distinguish file headers from diff content ([`02f0581`](https://github.com/GitoxideLabs/gitoxide/commit/02f058101f56ceeec5e85e4f05bbf8e6f89915e2))
+  - Toggle a structural diff file-tree panel ([`6e40d17`](https://github.com/GitoxideLabs/gitoxide/commit/6e40d1788b5ba8d8a75dc81867df5ebffde07bd4))
+  - Toggle structural diff context ([`31c1d19`](https://github.com/GitoxideLabs/gitoxide/commit/31c1d19db9d942576421d1a3de9e4509fa303910))
+  - Navigate built-in diffs with the mouse ([`1677262`](https://github.com/GitoxideLabs/gitoxide/commit/16772620f8fa6fa97826f8fa273b3598ca17811b))
+  - Pin file headers while scrolling built-in diffs ([`5c56fe8`](https://github.com/GitoxideLabs/gitoxide/commit/5c56fe8bef21ed74d75b435993b173543c8e2ee7))
+  - Toggle production-only structural review ([`2512f79`](https://github.com/GitoxideLabs/gitoxide/commit/2512f79463551ffe1d24eb9d4bfe5ecf692d8906))
+  - Filter non-production structural declarations ([`d017c6b`](https://github.com/GitoxideLabs/gitoxide/commit/d017c6b24c1d6d4d533e3d22dd2db57ed424ecc8))
+  - Color structural diffs with the terminal theme ([`e7c567b`](https://github.com/GitoxideLabs/gitoxide/commit/e7c567bc8f4410aecf0588efd8f770932e628577))
+  - Review structural diffs in a continuous TUI view ([`41dccd8`](https://github.com/GitoxideLabs/gitoxide/commit/41dccd8ee2b733ca0f928ab189ceb03c44b1f40b))
+  - Persist fatal errors and panic diagnostics ([`9bd6079`](https://github.com/GitoxideLabs/gitoxide/commit/9bd60790510e9afbbd5fdc484424046a19b04f9b))
+  - Highlight commits without tree changes ([`ce08cae`](https://github.com/GitoxideLabs/gitoxide/commit/ce08caec82336df90c6c0453dcf7572c809ba1de))
+  - Store lane children contiguously ([`7deccdd`](https://github.com/GitoxideLabs/gitoxide/commit/7deccddfa1711dbe2846ba51df31951fb482b45c))
+  - Avoid temporary history and lane allocations ([`7ec9e7e`](https://github.com/GitoxideLabs/gitoxide/commit/7ec9e7e231e5e0964fb63a50989f4c10e1cb6f68))
+  - Reduce retained history memory with indexed caches ([`f219ad6`](https://github.com/GitoxideLabs/gitoxide/commit/f219ad6cb3373e618d94c6389881d59817c20eb0))
+  - Navigate the worktree picker with `Ctrl-n` and `Ctrl-p` ([`0f7db86`](https://github.com/GitoxideLabs/gitoxide/commit/0f7db8607aa58f278cc62c3360508120f2550d84))
+  - Leave the calling shell worktree before removal ([`f9f13bd`](https://github.com/GitoxideLabs/gitoxide/commit/f9f13bd558833c7449c4eea4390977879b548126))
+  - Require a graphics reply before hiding the text graph ([`ea7941c`](https://github.com/GitoxideLabs/gitoxide/commit/ea7941cbc3dcac1104f44654222474fce2165fcb))
+  - Finish shutdown when the terminal disconnects ([`82caf60`](https://github.com/GitoxideLabs/gitoxide/commit/82caf604729f49f7bacbf53bd9bed7d23ea23b82))
+  - Document reused status data and pattern-file loading ([`c7cad40`](https://github.com/GitoxideLabs/gitoxide/commit/c7cad40de95040b1fd61c11536afc2240522db55))
+  - Query stored tree check-result messages ([`f2a4531`](https://github.com/GitoxideLabs/gitoxide/commit/f2a453177880ce6bad818de365c647f4179c414c))
+  - Attach messages to tree check results ([`3939359`](https://github.com/GitoxideLabs/gitoxide/commit/39393591a3837f3f15da527e8eeac85c8cb34800))
+  - Keep fixture metadata out of Tix assertion diagnostics ([`eb4d94f`](https://github.com/GitoxideLabs/gitoxide/commit/eb4d94f3012cb6a3785bf2e3cafbb2346d4575f1))
+  - Retain force-push leases for URL remotes ([`2178efe`](https://github.com/GitoxideLabs/gitoxide/commit/2178efe9661cc374b74bac1585d9b1da8e0c7d4b))
+  - Show and pin open GitHub pull requests ([`5c8dee9`](https://github.com/GitoxideLabs/gitoxide/commit/5c8dee9d0cdd7d991b366232eae00179fc26fa39))
+  - Retain active reviews when ordinary pins are removed ([`644352c`](https://github.com/GitoxideLabs/gitoxide/commit/644352c2e0dfd7fcf3d133b05bb2679b7a04e2e7))
+  - Exclude textconv output from diff stats ([`6259116`](https://github.com/GitoxideLabs/gitoxide/commit/6259116e55dc6d72d67c5e8e8943c53088432137))
+  - Allow discarding files during conflict resolution ([`1e59b02`](https://github.com/GitoxideLabs/gitoxide/commit/1e59b02875aa15e590c87ccc1d8544cf1a4446a3))
+  - Retain patch approval while lazy rebase is pending ([`e46cca0`](https://github.com/GitoxideLabs/gitoxide/commit/e46cca07b6df12a3d0f300fbfbba36683e897416))
+  - Pin fetched refs that descend from visible history ([`3d0408d`](https://github.com/GitoxideLabs/gitoxide/commit/3d0408d52b590906b786e4a60bc34446c761be84))
+  - Associate symbolic pin markers with reference labels ([`0b5718e`](https://github.com/GitoxideLabs/gitoxide/commit/0b5718e3144aa8c494d4fcee0aaccc2e28084bbe))
+  - Expose orphaned review-return pins for removal ([`9433ee3`](https://github.com/GitoxideLabs/gitoxide/commit/9433ee38386b4b32a66e25caa25daf0149dfbcfe))
+  - Choose Alt-click endpoints by the visible line midpoint ([`dba0cb3`](https://github.com/GitoxideLabs/gitoxide/commit/dba0cb320fd559b0fd41234064ee42ad5f23b290))
+  - Ignore hidden ancestor pins when deriving rebase bases ([`2a253c9`](https://github.com/GitoxideLabs/gitoxide/commit/2a253c97987f7e7eda9b7968056d7f1de71b65c1))
+  - Draw graphics without native pixel-size queries ([`0f2a155`](https://github.com/GitoxideLabs/gitoxide/commit/0f2a155c007ed2b82bfb309affc74db9408b280d))
+  - Speed up rasterization of crossing gaps ([`a13a71a`](https://github.com/GitoxideLabs/gitoxide/commit/a13a71ae62ae90d5bee8e2e79c322d416bf2c126))
+  - Restore the terminal on termination signals ([`e917e1d`](https://github.com/GitoxideLabs/gitoxide/commit/e917e1d45a2c96765739a62baebb28aa2766e66f))
+  - Adapt graphical colors to the terminal theme ([`6b1a437`](https://github.com/GitoxideLabs/gitoxide/commit/6b1a43708a6ea7929165d6f739a641320e953657))
+  - Align and style command palette columns ([`97ed6e8`](https://github.com/GitoxideLabs/gitoxide/commit/97ed6e8fb5772136bc4e3e45743e9bf2a664bbde))
+  - Position selected rows with Vim viewport commands ([`0487c02`](https://github.com/GitoxideLabs/gitoxide/commit/0487c023e86889c24d9e4ac512e1c7264dff22c5))
+  - Preview and select graph routes with Alt-hover ([`8e6d76a`](https://github.com/GitoxideLabs/gitoxide/commit/8e6d76a34fff77fe2a886992cf4859d33bc184fb))
+  - Use an arrow mouse pointer ([`d39dfdc`](https://github.com/GitoxideLabs/gitoxide/commit/d39dfdcf198dd6f1074fd4c22680d8db72c23f1a))
+  - Round graphical ref-tree bends ([`8d3b74a`](https://github.com/GitoxideLabs/gitoxide/commit/8d3b74a4c0e8a0b1846846c6f75d38666a326b6b))
+  - Select visible rows with mouse clicks ([`13a08a2`](https://github.com/GitoxideLabs/gitoxide/commit/13a08a20febc070e8218939c2e9b492a33e9358f))
+  - Separate graphical routes sharing a commit lane ([`081299d`](https://github.com/GitoxideLabs/gitoxide/commit/081299dac0b678ad9fb78f3b78e10d8aa0e6cdc8))
+  - Preserve established first-parent route colors ([`39ace9b`](https://github.com/GitoxideLabs/gitoxide/commit/39ace9b7e16e733a1088132078a7b291417da0bb))
+  - Reduce graphical scrolling overhead ([`886a665`](https://github.com/GitoxideLabs/gitoxide/commit/886a665f49a1d4a9c0c7746a2b48d33f88f70244))
+  - Round graphical history bends ([`8eb581d`](https://github.com/GitoxideLabs/gitoxide/commit/8eb581d73c37cfb10f91466689a7d8d8153b90c7))
+  - Avoid blob diffs for submodule tree changes ([`334e809`](https://github.com/GitoxideLabs/gitoxide/commit/334e8091efff61f361e8e789448b120bc415a76a))
+  - Reveal changes for actions with hidden diff data ([`50a1c9c`](https://github.com/GitoxideLabs/gitoxide/commit/50a1c9cc6487e9742a0d84eacf55a4a499a430fd))
+  - Present graphical frames atomically ([`1ceda38`](https://github.com/GitoxideLabs/gitoxide/commit/1ceda380eb567103e7d3ec2889dab3d8b851c9f7))
+  - Draw straight graphical history routes ([`4ee7be7`](https://github.com/GitoxideLabs/gitoxide/commit/4ee7be767732b376fef80d58b3cd472b9229b637))
+  - Stabilize the Windows console editor regression test ([`7514167`](https://github.com/GitoxideLabs/gitoxide/commit/7514167b4fc4a48607117d00045e4ee88f26fdf6))
+  - Keep graphical route colors stable across lanes ([`b463a05`](https://github.com/GitoxideLabs/gitoxide/commit/b463a051047c9c099fca3164a10a78a63f4e8f52))
+  - Preview every topological route while holding Shift ([`46836cc`](https://github.com/GitoxideLabs/gitoxide/commit/46836ccc9202296c72c93f4f7332b4e3282d7589))
+  - Preview the selected topological navigation path ([`a47e4a6`](https://github.com/GitoxideLabs/gitoxide/commit/a47e4a69990119b3653fd8de99cbeaec1b8b867e))
+  - Keep graph routes orthogonal and crossings distinct ([`83b0c37`](https://github.com/GitoxideLabs/gitoxide/commit/83b0c372f7ea72f401797bb17af7f259b628bf30))
+  - Reuse graph placements while scrolling ([`61728cd`](https://github.com/GitoxideLabs/gitoxide/commit/61728cd67d03ddd9ec8779bc4cdf70ea9737395e))
+  - Draw connected commit graphs with Kitty graphics ([`5ff97de`](https://github.com/GitoxideLabs/gitoxide/commit/5ff97de2c42a495b54a8efda3bc66476148d4785))
+  - Return to history before quitting the ref-tree ([`1f3266f`](https://github.com/GitoxideLabs/gitoxide/commit/1f3266fcf5090f219027ac3d3fb40d74ad223e5c))
+  - Navigate full-screen commit messages with familiar keys ([`cf04efd`](https://github.com/GitoxideLabs/gitoxide/commit/cf04efdb4e78f99b87baabc8b1e2d3034df8e47d))
+  - Close panels before quitting with `q` ([`9e6c29a`](https://github.com/GitoxideLabs/gitoxide/commit/9e6c29a54bec60095fa83decbbf48b397f15119d))
+  - Make the commit view expandable to full-screen ([`2c8129e`](https://github.com/GitoxideLabs/gitoxide/commit/2c8129e7ac4bf44441da9a0d74db6a4b166e68b7))
+  - Condense ref-tree controls into prefix menus ([`2992e57`](https://github.com/GitoxideLabs/gitoxide/commit/2992e57818f7d428ca3f08e837a8ba7863407171))
+  - Share action prefixes and menus with the ref-tree ([`d56f298`](https://github.com/GitoxideLabs/gitoxide/commit/d56f2987b6429879bea84771900f8112342b0b59))
+  - Offer every configured agent trailer value ([`9573961`](https://github.com/GitoxideLabs/gitoxide/commit/9573961958942819de2a413f41fdd74c57d61ae8))
+  - Associate stashes with stable change identities ([`8222009`](https://github.com/GitoxideLabs/gitoxide/commit/82220093d2fac4dbe59ac39d8f620fc3d4b1f568))
+  - List and recover saved stashes ([`4bbee8d`](https://github.com/GitoxideLabs/gitoxide/commit/4bbee8d7b19bd4d746a243a50100903af26bbfed))
+  - Serialize stash creation with history rewrites ([`305c36e`](https://github.com/GitoxideLabs/gitoxide/commit/305c36edec554769915c93a55453ba0beb428824))
+  - Color action shortcuts cyan ([`c3e7e5e`](https://github.com/GitoxideLabs/gitoxide/commit/c3e7e5e615ae8d4763a0d7b0b959a0761e95dfbc))
+  - Group worktree conflicts above other changes ([`191e581`](https://github.com/GitoxideLabs/gitoxide/commit/191e581764dc4aaf492846270856273757a0f6f5))
+  - Include all commits in rebase todos with ancestor pins ([`5564b0a`](https://github.com/GitoxideLabs/gitoxide/commit/5564b0abd2f8469c5852ba94901086049e1f4408))
+  - Preserve other refs when creating on a hidden base ([`1e2a058`](https://github.com/GitoxideLabs/gitoxide/commit/1e2a058aab693e8e4152d03630cefb845586c339))
+  - Skip notifications for ignored worktree files ([`f6f7dce`](https://github.com/GitoxideLabs/gitoxide/commit/f6f7dce11896972157108e3f19ee03312725ea08))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Consume monitored status snapshots ([`a305d40`](https://github.com/GitoxideLabs/gitoxide/commit/a305d40422b787638656ac7e51a75bb258699536))
+  - Merge pull request #3365 from GitoxideLabs/pathspec-improvements ([`3a268c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a268c29b2bf0e9abb56322522b383a3524dbfb1))
+  - Show worktree changes alongside status warnings ([`6d4fe49`](https://github.com/GitoxideLabs/gitoxide/commit/6d4fe49beb6cd4cc1a844fccbfddb1c94e64eb11))
+  - Merge pull request #3314 from GitoxideLabs/supersede-3287 ([`d66464e`](https://github.com/GitoxideLabs/gitoxide/commit/d66464e8fd8a7d53b361622e1e810b41b990fcd6))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Merge pull request #2853 from GitoxideLabs/odb-parallelism ([`9fd2e0d`](https://github.com/GitoxideLabs/gitoxide/commit/9fd2e0d934d4e38eb26c27fc2b14f18768aa7be8))
+  - Merge pull request #3270 from pengzh1/fix/imara-diff-keep-line-endings ([`242ca24`](https://github.com/GitoxideLabs/gitoxide/commit/242ca244642a5501b1bbc284be36c1bdc855d567))
+  - Preserve carriage returns in pager diffs ([`8264ece`](https://github.com/GitoxideLabs/gitoxide/commit/8264ecef2c8b77fbfcfb918854a6ad9743960972))
+  - Merge pull request #3253 from pengzh1/fix/mailmap-keep-non-ascii-whitespace ([`9615ec5`](https://github.com/GitoxideLabs/gitoxide/commit/9615ec504d7295719961fd16918637f55c84e5a1))
+  - Preserve indented autosquash markers ([`bab4547`](https://github.com/GitoxideLabs/gitoxide/commit/bab4547e5c999360df44ae183b349e0db8fcc855))
+  - Review ([`5fe76ed`](https://github.com/GitoxideLabs/gitoxide/commit/5fe76ed0fcd58ddb2edb2719d189de1989b83249))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Pass cancellation predicates through Tix's background work ([`140006f`](https://github.com/GitoxideLabs/gitoxide/commit/140006f7bb4a00d504899c1528c631694b7f0371))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Avoid symlink probes during incremental status ([`5e1c01c`](https://github.com/GitoxideLabs/gitoxide/commit/5e1c01c5e5b82ada68057565db1b3e5f3c9aeef5))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.7.0 (2026-11-22)
 
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 19 commits contributed to the release.
+- 20 commits contributed to the release.
 - 31 days passed between releases.
 - 0 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -18,6 +2110,7 @@
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3230 from GitoxideLabs/allocation-free-ref-iteration ([`732cc15`](https://github.com/GitoxideLabs/gitoxide/commit/732cc157a1481fe9180fa30d926ad2dcf0a8d5d6))
   - Merge pull request #3028 from GitoxideLabs/repo-sharing-permissions ([`a77e8d4`](https://github.com/GitoxideLabs/gitoxide/commit/a77e8d4170486d8c098faa58ab0774b1eb2a2e85))

@@ -5,6 +5,85 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.18.0 (2027-01-02)
+
+### Bug Fixes
+
+- <csr-id-b5e376bde38715bd3e846514c780cc54d89d1c90/> require local Windows volumes for ownership trust
+  <!-- agent -->
+  Repository discovery uses path ownership to decide how much trust to place
+  in repository configuration. On Windows, only grant ownership-based trust
+  when the filesystem is on a volume Windows can verify as local.
+  
+  Recognize UNC paths before filesystem access, following Git for Windows
+  at `bc7d710cfd` in `compat/mingw.c`. Require a volume GUID on the handle
+  used to check ownership so locality remains a property of the opened
+  object. Keep the home directory exception on verified local volumes.
+  
+  The UNC classification test fails with the old assumption that every
+  path can be checked for ownership. The classification and canonical
+  local-path tests pass, as do the Windows `gix-sec` and `gix-discover`
+  all-feature suites and the `gix` `safe.directory` tests.
+- <csr-id-947a69cf5347e579d00629fa109f2716573fdcf5/> only honor `SUDO_UID` when running as root
+  `is_path_owned_by_current_user()` consulted `SUDO_UID` for every effective user id,
+  so a path owned by somebody else was reported as owned whenever that variable named
+  its owner. `SUDO_UID` is an ordinary environment variable, which is why Git reads it
+  only once `geteuid()` already is `root` (`git-compat-util.h`):
+  
+  ```c
+  if (euid == ROOT_UID)
+  {
+  	if (st.st_uid == ROOT_UID)
+  		return 1;
+  	else
+  		extract_id_from_env("SUDO_UID", &euid);
+  }
+  
+  return st.st_uid == euid;
+  ```
+  
+  Git's comment above `extract_id_from_env()` spells the rule out: "Do not use this
+  function when (1) `geteuid()` did not say we are running as 'root'".
+  
+  This matters because the function backs `Trust::from_path_ownership()` and through it
+  `gix_discover::repository::trust()`, so with the fallback reachable from an
+  unprivileged process the environment alone can lift a repository owned by another user
+  from `Trust::Reduced` to `Trust::Full`, which is what decides whether its configuration
+  is read and whether the programs it names are run.
+  
+  The uid comparison moves into a private `is_owned_by()` so the three inputs can be
+  covered by a unit test without a root account or a foreign-owned path. `sudo` keeps
+  working unchanged: for `euid == 0` the behavior is the same as before, as it is
+  whenever `SUDO_UID` is unset.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 9 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 2 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3448 from GitoxideLabs/gix-sec-fix ([`9487bd0`](https://github.com/GitoxideLabs/gitoxide/commit/9487bd04c07e04100a7b0ba9641dc00c1be9a990))
+  - Require local Windows volumes for ownership trust ([`b5e376b`](https://github.com/GitoxideLabs/gitoxide/commit/b5e376bde38715bd3e846514c780cc54d89d1c90))
+  - Merge pull request #3444 from nab-iha3/sudo-uid-root-only ([`7e894a2`](https://github.com/GitoxideLabs/gitoxide/commit/7e894a279fc49a6b084e521c6dc37698cc0f47fe))
+  - Review ([`543442c`](https://github.com/GitoxideLabs/gitoxide/commit/543442c96ea0c2d8b63dbb47910cb76d768f4875))
+  - Only honor `SUDO_UID` when running as root ([`947a69c`](https://github.com/GitoxideLabs/gitoxide/commit/947a69cf5347e579d00629fa109f2716573fdcf5))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Upgrade Windows-specific dependencies ([`ecd4606`](https://github.com/GitoxideLabs/gitoxide/commit/ecd4606e82d904c63c466e90fbec627be76cd4ce))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.17.0 (2026-11-22)
 
 ### Bug Fixes
@@ -54,7 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 13 commits contributed to the release.
+- 14 commits contributed to the release.
 - 45 days passed between releases.
 - 2 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3196](https://github.com/GitoxideLabs/gitoxide/issues/3196)
@@ -68,6 +147,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3196](https://github.com/GitoxideLabs/gitoxide/issues/3196)**
   - Support long Windows ownership paths ([`e5ec908`](https://github.com/GitoxideLabs/gitoxide/commit/e5ec9086a72cb63de8e528f81da40b2ebb9ae77e))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3220 from GitoxideLabs/trust-in-CLI ([`689a724`](https://github.com/GitoxideLabs/gitoxide/commit/689a72495f618743599e5e2ba65f278b98079d33))
   - Remove `trust::Mapping` and `DefaultForLevel` ([`7aa36be`](https://github.com/GitoxideLabs/gitoxide/commit/7aa36be99bb3529d76c49d3b783765c37504313f))

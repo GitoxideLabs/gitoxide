@@ -5,6 +5,297 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.66.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-2c3c0f52463b6baef845e4b3ad6bab2aa7087769/> add interactive status across worktrees
+  <!-- agent -->
+  When working across several repositories and linked worktrees, checking
+  which checkouts are dirty requires switching directories or reading the
+  watch event log. `gix watch status --interactive` displays one heading per
+  changed worktree with its changed files. `--untracked=normal` collapses
+  untracked directories in either display, as in `gix status --watch`.
+  
+  Use the same repository discovery, notifications, ref and status refreshes,
+  and retry handling for snapshots and the log. Keep explicitly selected
+  watch roots independent and deduplicate only displayed checkouts, so
+  removing one root leaves the others covered.
+  
+  Use the alternate screen through `crossterm` for both live status views.
+  Resizing the terminal can reflow the previous snapshot into an unknown
+  number of rows. Clearing the alternate screen redraws the view without
+  leaving copies in scrollback and restores the main screen on exit. Reserve
+  space for each dirty checkout and prioritize marked files. Stream complete
+  snapshots when redirected.
+  
+  Give changed rows a `[N]` suffix so successive edits to an already
+  modified file remain visible. Shorten the filename to preserve the suffix
+  when it fits. Use `console` for the bold cyan suffix and the staged green
+  and unstaged red codes, matching the default colors in Git's `wt-status.c`.
+  
+  Test repeated edits, linked checkout deduplication and removal, terminal
+  resizing, and matching edits below collapsed directories in both displays.
+  The removal test waits for the surviving checkout after inotify recovery
+  instead of assuming how many intermediate snapshots will appear.
+
+### Bug Fixes
+
+- <csr-id-453ce5e35a54e4ecc6410f1901ed1fedcd732534/> respect filesystem case sensitivity when organizing repositories
+  <!-- agent -->
+  A checkout can already match a remote URL even when its directory
+  uses different capitalization. Probe the destination filesystem rather
+  than relying on `core.ignoreCase`, and check that the paths identify
+  the same directory before treating them as equivalent.
+  
+  Exercise both `origin` and another configured remote in simulation
+  and execution modes with a deliberately contrary Git setting.
+- <csr-id-f6cb8d0ded4232ac066e9c1ed29fdc0dc957badd/> keep linked checkouts usable when organizing repositories
+  <!-- agent -->
+  Users choose where linked checkouts live. Exclude them from moves
+  and skip a parent containing one of its registered checkouts. Leave
+  repositories in place if the location matches another configured
+  fetch URL instead of just `origin`.
+  
+  Use `gix::worktree::relocate()` only during execution. Let it lock
+  and update links around the normal or staged directory move using
+  `core.sharedRepository`. Simulation reports the intended move without
+  inspecting or locking worktree links. Document recovery if interrupted.
+- <csr-id-f5bac64ad69a8b7a984ec2ce6377cc984e1dd9d8/> keep `gix watch status` responsive during nested repository churn
+  <!-- agent -->
+  Temporarily exposing `**/generated-do-not-edit/` can queue hundreds of
+  repository opens and status scans. Restoring the ignore rule had no effect
+  until the last initial scan finished. Pooled cleanup then rebuilt the same
+  large watch set for every subscription released.
+  
+  Allow at least one new discovery per pass, then yield after the polling
+  interval. Keep servicing live projects and rebuild reachability before
+  opening more. Batch removals across each pass, including early returns.
+  
+  With 150 nested repositories on macOS, the time from the last removal log
+  to a subsequent root edit appearing fell from 3.37 s to 0.27 s with the
+  default 250 ms polling interval. Exercise incremental discovery with and
+  without pooling in the integration test.
+- <csr-id-794a5ed3397f66f39461e61c38df6cba31db1638/> strip trailing /.git from URLs and reject .git worktree destinations
+  When deriving a default clone destination directory from a URL without an
+  explicit target path, strip any trailing /.git segment from the URL path
+  component (after separating HTTP/HTTPS query and fragment suffixes) before
+  extracting the repository basename, matching Git's guess_dir_name behavior,
+  and validate the derived name with gix_validate::path::component.
+  
+  Also reject Kind::WithWorktree clone destinations whose final component
+  aliases .git (including case-folded, HFS+ ignorable-codepoint, and NTFS
+  8.3/trailing-dot variants) in gix::clone::PrepareFetch::new so a worktree
+  clone cannot materialize tracked files into a .git directory.
+- <csr-id-eaf1c2017391b9cc01652ff1ddcfe000b3c87d4e/> include matching gitlinks in index listings
+  `gix index entries` omitted gitlinks selected by a literal directory
+  pathspec. Pass the submodule mode to the index entry matcher so a
+  pathspec such as `module/` agrees with Git even before checkout.
+  
+  Compare the listing with `git ls-files` for literal and wildcard
+  patterns, exclusions, attributes, root-relative spelling, and
+  matching from the submodule directory.
+- <csr-id-a7ae7297a821c5e89f5a7cca657903a4fca5c75d/> keep filtered index output valid JSON
+  `gix index entries --format json` wrote a comma after a matched
+  entry whenever the raw index iterator had another entry. If the
+  remaining entries were filtered out, the resulting array had a
+  trailing comma and JSON readers could not parse it.
+  
+  Write a separator before each emitted entry after the first.
+  Share that state across submodule recursion because entries from
+  every repository are printed into the same array.
+  
+  The regression parses the output for one matched entry followed
+  by a filtered entry, for all entries, and for an empty result.
+  It failed with a trailing comma before the fix. The serde test
+  and a non-serde build pass afterward.
+- <csr-id-2a010eb366cbd9eea705ec85bd7e3df43031956f/> let `gix commit describe` name any revision that peels to a commit
+  `gix commit describe <revision>` resolved the revision and required the
+  resulting object to be a commit. An annotated tag resolves to a tag object,
+  so the command failed instead of printing a name:
+  
+      Object named 432eaa77431a908af9d516cbdd12f11a4fc65dc0 was supposed to be of kind commit, but was kind tag.
+  
+  The same happened for the id of a tag object and for a tag of a tag.
+  
+  Git treats the argument as a commit-ish. In `builtin/describe.c`,
+  `describe()` resolves the argument with `repo_get_oid()` and passes the
+  object to `lookup_commit_reference_gently()`, then describes the commit it
+  gets back. `git describe v1` therefore prints `v1`, and so do
+  `git describe <id of a tag object>` and `git describe <tag of a tag>`.
+  
+  Resolve the revision with `peel_to_commit()` instead, which follows tag
+  objects until a commit is reached. Appending `^{commit}` to the revision,
+  as `verify()` and `sign()` in this file do, is not an option here: the
+  suffix becomes part of the search text of a `:<text>` revision, so `:/c2`
+  would no longer resolve.
+  
+  A tag that points to a tree is still rejected, as it is by Git. The message
+  changes to "Last encountered object … was tree while trying to peel to
+  commit", which names the kind of the object that stopped the search.
+  
+  `gitoxide-core/tests/describe.rs` is new. It describes 11 revisions of a
+  read-only fixture and compares each name with the one Git prints, once for
+  annotated tags only and once for all tags. A third test asserts that a tag
+  of a tree is an error in both modes.
+
+### Performance
+
+- <csr-id-9e87f5f87f3125b49b4b61514390d8fa6d26dbea/> create one tree-diff resource cache per `hours` worker
+  `for_each_to_obtain_tree()` created a resource cache for each commit.
+  Create it once per worker and pass it to `for_each_to_obtain_tree_with_cache()`.
+- <csr-id-40af51280800eac843535e4de75444eb0e663f5b/> parallelize signature extraction in `ein t hours`
+  Only tested its performance and it now definitely scales with cores, while
+  reaching only 5.4x with 16 cores, probably also because of synchronization
+  
+  <!-- agent -->
+  On large packed histories, reading commit objects to obtain author and
+  co-author signatures dominates the history walk. A commit-graph can
+  supply ancestry while independent workers read the actual commit
+  objects. Commits outside the graph still reuse the walker's reads.
+  
+  Send batches through worker-local queues without a shared author table.
+  Keep each worker's results grouped by email and reuse a single sort
+  buffer in the final reduction. Preserve traversal order for timestamp
+  ties and retry the object walk when a cached commit is missing.
+  
+  On 1,352,640 Linux commits at `707df3375124` with Sirocco, the median of
+  five warm `ein t hours -p` runs went from 4.36 s to 0.82 s. Eight
+  workers took 0.80 s, and `gix rev list -l` took 0.57 s in the same
+  benchmark. The old and new reports were byte-identical.
+- <csr-id-64537c6d16af5c296fcc6bb9ec77d1a82a3c0377/> batch signature extraction in `ein t hours`
+  <!-- agent -->
+  The commit traversal sent raw commit data to the signature worker one
+  commit at a time. The frequent wakeups dominated system CPU time when
+  walking large histories.
+  
+  Send up to 1,024 commits per channel message and flush the final batch
+  before closing the channel. Test a history with one full batch and one
+  trailing commit so the estimate must include both.
+  
+  On 1,352,640 Linux commits at `707df3375124` with Sirocco, the median of
+  three warm `ein t hours -p` runs went from 5.49 s to 4.56 s wall time and
+  from 1.627 s to 0.065 s system CPU time. Reported involuntary context
+  switches fell from 1,066,962 to 1,423. Batches of 64 and 256 took 4.59 s
+  and 4.57 s respectively. The CLI produced byte-identical output.
+- <csr-id-5fbd4aa9b447e8ef27b2d99661464223ee7b63c0/> batch cold ODB header lookups
+  <!-- agent -->
+  Keep object IDs during the serial statistics pass so an extra cold
+  header pass can also run with one thread. After reopening the
+  repository, process the cold pass in chunks of 1,000 IDs, matching
+  the first pass. Update progress once per chunk and let each worker
+  use its own ODB handle.
+  
+  Exercise the public statistics API against a read-only pack with
+  2,001 objects. Both one and two threads must report the packed
+  counts and visit both full chunks and the remaining object.
+
+### Changed (BREAKING)
+
+- <csr-id-e61a2f3c4af7a0299c468202eb686605489fc15b/> limit status ahead/behind walks without a commit-graph
+  <!-- agent -->
+  On the Git source checkout with `core.commitGraph=false`, counting
+  commits against the upstream dominated `gix status --ahead-behind`.
+  A warm release measurement of the original optimization reduced status
+  from 218 ms to 31 ms while reporting 0 ahead and 1,325 behind.
+  
+  Use the default lookahead for status and its monitor. The public
+  `repository::status::Options::ahead_behind` flag no longer promises exact
+  counts without a commit-graph: skewed dates can cause overcounts. State
+  that tradeoff in the CLI help. Callers that need exact counts can use
+  `gix::Repository::ahead_behind_counts()` with `require_exact: true`.
+
+### New Features (BREAKING)
+
+- <csr-id-8b0d92b6a8cd55b58e54d9ada03409736fb4ddbe/> expose repository walk options in `gix dirwalk`
+  <!-- agent -->
+  Use the command to inspect the same traversal and entry metadata that
+  repository operations use. This makes it possible to see how pathspecs,
+  collapse modes, ignore rules, and deletion protection interact.
+  
+  Use the repository walk options and apply result pathspecs in the CLI delegate.
+  Support `--entries` to stream classifications and collapsed-directory
+  status, and include the actual traversal root in `--statistics`.
+  Keep the default count output and use the normal configuration
+  overrides for case sensitivity and Unicode precomposition.
+  
+  Exercise entry output, collapsed members, and both checked and opaque
+  deletion walks in CLI tests.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 55 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 14 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3483 from GitoxideLabs/watch-status-interactive ([`ea28c1c`](https://github.com/GitoxideLabs/gitoxide/commit/ea28c1c120593ce6cd0ebab64d0032355814eef4))
+  - Merge pull request #3469 from krlvi/windows-notify-neighbours ([`c9f18db`](https://github.com/GitoxideLabs/gitoxide/commit/c9f18dbd4e92c8c867b7eeb2cd2889b12caba4ad))
+  - Add interactive status across worktrees ([`2c3c0f5`](https://github.com/GitoxideLabs/gitoxide/commit/2c3c0f52463b6baef845e4b3ad6bab2aa7087769))
+  - Merge pull request #3466 from GitoxideLabs/ahead-behind-perf ([`2332f04`](https://github.com/GitoxideLabs/gitoxide/commit/2332f04b9d2f419e7dee9e69fe253871d558f555))
+  - Limit status ahead/behind walks without a commit-graph ([`e61a2f3`](https://github.com/GitoxideLabs/gitoxide/commit/e61a2f3c4af7a0299c468202eb686605489fc15b))
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3392 from GitoxideLabs/implicit-core-autocrlf ([`47d1db0`](https://github.com/GitoxideLabs/gitoxide/commit/47d1db0d9049a8ad67f9976c426ddf682bfbcb8f))
+  - Merge pull request #3449 from GitoxideLabs/fix-curl-redirect ([`2df43bb`](https://github.com/GitoxideLabs/gitoxide/commit/2df43bb25904906a7a691a028e069637e41b1e26))
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Merge pull request #3436 from krlvi/fix-config-flush ([`08d70db`](https://github.com/GitoxideLabs/gitoxide/commit/08d70db7730e3424fed44ea52744a446133bd4d5))
+  - Merge pull request #3428 from GitoxideLabs/dedup-watches-trials ([`ff7613f`](https://github.com/GitoxideLabs/gitoxide/commit/ff7613fe7af85a2a311e29c888f626cb9114fdee))
+  - Merge pull request #3419 from g4lb/perf-stats-one-cache ([`71b666d`](https://github.com/GitoxideLabs/gitoxide/commit/71b666d29e87b961e6ff394bd26db13fa2d7604a))
+  - Create one tree-diff resource cache per `hours` worker ([`9e87f5f`](https://github.com/GitoxideLabs/gitoxide/commit/9e87f5f87f3125b49b4b61514390d8fa6d26dbea))
+  - Merge pull request #3410 from yuxino/fix-rustdoc-redundant-monitor-links ([`4ef6b6f`](https://github.com/GitoxideLabs/gitoxide/commit/4ef6b6f18fa2210e5474b60625531c6784b1557a))
+  - Fix Clippy warnings from Rust 1.101 ([`53fba1b`](https://github.com/GitoxideLabs/gitoxide/commit/53fba1b0584364155257042b97630be2542e0111))
+  - Merge pull request #3376 from GitoxideLabs/ein-organise-fix ([`5bfba9e`](https://github.com/GitoxideLabs/gitoxide/commit/5bfba9e7ba5f4436f4b269a409d5a7187c02884f))
+  - Respect filesystem case sensitivity when organizing repositories ([`453ce5e`](https://github.com/GitoxideLabs/gitoxide/commit/453ce5e35a54e4ecc6410f1901ed1fedcd732534))
+  - Fixup! fix(gitoxide-core): keep linked checkouts usable when organizing repositories ([`bc51c3f`](https://github.com/GitoxideLabs/gitoxide/commit/bc51c3f6c25b7c65ae80e8f87eb3cc696b534cbc))
+  - Keep linked checkouts usable when organizing repositories ([`f6cb8d0`](https://github.com/GitoxideLabs/gitoxide/commit/f6cb8d0ded4232ac066e9c1ed29fdc0dc957badd))
+  - Merge pull request #3382 from GitoxideLabs/status-watch-more ([`cb7fb5c`](https://github.com/GitoxideLabs/gitoxide/commit/cb7fb5c297366f8fde762eed5462e55b90839a62))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Keep `gix watch status` responsive during nested repository churn ([`f5bac64`](https://github.com/GitoxideLabs/gitoxide/commit/f5bac64ad69a8b7a984ec2ce6377cc984e1dd9d8))
+  - Merge pull request #3372 from GitoxideLabs/fix-clone-url ([`fd9fe32`](https://github.com/GitoxideLabs/gitoxide/commit/fd9fe324f644ce33da1c319619432069efba6100))
+  - Review ([`4b50ff7`](https://github.com/GitoxideLabs/gitoxide/commit/4b50ff73d965b164bba16c36b545e51eeacfc52b))
+  - Strip trailing /.git from URLs and reject .git worktree destinations ([`794a5ed`](https://github.com/GitoxideLabs/gitoxide/commit/794a5ed3397f66f39461e61c38df6cba31db1638))
+  - Merge pull request #3365 from GitoxideLabs/pathspec-improvements ([`3a268c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a268c29b2bf0e9abb56322522b383a3524dbfb1))
+  - Include matching gitlinks in index listings ([`eaf1c20`](https://github.com/GitoxideLabs/gitoxide/commit/eaf1c2017391b9cc01652ff1ddcfe000b3c87d4e))
+  - Keep filtered index output valid JSON ([`a7ae729`](https://github.com/GitoxideLabs/gitoxide/commit/a7ae7297a821c5e89f5a7cca657903a4fca5c75d))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Upgrade `dua-core`, `rusqlite`, and the HTTP/3 dependencies ([`20a1424`](https://github.com/GitoxideLabs/gitoxide/commit/20a1424ef6a6b609fe02ebe2dad6e509f225bd51))
+  - Merge pull request #3335 from GitoxideLabs/status-failure-resistance ([`6474ab7`](https://github.com/GitoxideLabs/gitoxide/commit/6474ab7f5a1479b6f70d1db17ed5f25a08102419))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Expose repository walk options in `gix dirwalk` ([`8b0d92b`](https://github.com/GitoxideLabs/gitoxide/commit/8b0d92b6a8cd55b58e54d9ada03409736fb4ddbe))
+  - Merge pull request #3017 from GitoxideLabs/http-proxy-reqwest ([`26224bf`](https://github.com/GitoxideLabs/gitoxide/commit/26224bfc095345a1686cab66a679e12e642ae20f))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Merge pull request #3288 from GitoxideLabs/url-matching ([`3bf152f`](https://github.com/GitoxideLabs/gitoxide/commit/3bf152f1519be2cb33df22902cbfdaf1963f22ea))
+  - Merge pull request #3282 from GitoxideLabs/gitoxide-core-perf ([`b86e3e2`](https://github.com/GitoxideLabs/gitoxide/commit/b86e3e242dd98c517a0914a0df2d2c677d48f532))
+  - Parallelize signature extraction in `ein t hours` ([`40af512`](https://github.com/GitoxideLabs/gitoxide/commit/40af51280800eac843535e4de75444eb0e663f5b))
+  - Batch signature extraction in `ein t hours` ([`64537c6`](https://github.com/GitoxideLabs/gitoxide/commit/64537c6d16af5c296fcc6bb9ec77d1a82a3c0377))
+  - Batch cold ODB header lookups ([`5fbd4aa`](https://github.com/GitoxideLabs/gitoxide/commit/5fbd4aa9b447e8ef27b2d99661464223ee7b63c0))
+  - Merge pull request #3279 from pengzh1/fix/describe-peel-input-to-commit ([`b459e4c`](https://github.com/GitoxideLabs/gitoxide/commit/b459e4c229de3b4b3995fe21fdee4a44b82f5227))
+  - Let `gix commit describe` name any revision that peels to a commit ([`2a010eb`](https://github.com/GitoxideLabs/gitoxide/commit/2a010eb366cbd9eea705ec85bd7e3df43031956f))
+  - Merge pull request #3270 from pengzh1/fix/imara-diff-keep-line-endings ([`242ca24`](https://github.com/GitoxideLabs/gitoxide/commit/242ca244642a5501b1bbc284be36c1bdc855d567))
+  - Merge pull request #3274 from GitoxideLabs/fix-fuxx ([`f9b2c54`](https://github.com/GitoxideLabs/gitoxide/commit/f9b2c547f40390dbe4aab241765b56173cdb21b7))
+  - Merge pull request #3255 from sambrightman/dirwalk-ignored-and-empty-collapse ([`43687a6`](https://github.com/GitoxideLabs/gitoxide/commit/43687a6cb9a167397ed5902865ac76171e7c83f1))
+  - Merge pull request #3253 from pengzh1/fix/mailmap-keep-non-ascii-whitespace ([`9615ec5`](https://github.com/GitoxideLabs/gitoxide/commit/9615ec504d7295719961fd16918637f55c84e5a1))
+  - Review ([`5fe76ed`](https://github.com/GitoxideLabs/gitoxide/commit/5fe76ed0fcd58ddb2edb2719d189de1989b83249))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Merge pull request #3245 from GitoxideLabs/rust-1.100-alloc ([`82621c6`](https://github.com/GitoxideLabs/gitoxide/commit/82621c6fee3b2fb89c38e5af5859d2c5cd2cf4ac))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Merge pull request #3246 from daniel-kindl/fix-histogram-git-parity ([`2bcb31d`](https://github.com/GitoxideLabs/gitoxide/commit/2bcb31df9f05fb1375e82f76521ac16ed5dbdf09))
+  - Review ([`c6cba81`](https://github.com/GitoxideLabs/gitoxide/commit/c6cba814e7928da31b73753f26153749740f52f1))
+  - Merge pull request #3236 from GitoxideLabs/fix-gix-protocol ([`9abb531`](https://github.com/GitoxideLabs/gitoxide/commit/9abb53183a296185fc4e98376bc4ab895f39c2fe))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.65.0 (2026-11-22)
 
 ### New Features (BREAKING)
@@ -68,7 +359,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 23 commits contributed to the release.
+- 24 commits contributed to the release.
 - 31 days passed between releases.
 - 4 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -80,6 +371,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Re-export `gix-fsck` as `gix::fsck` ([`1238c01`](https://github.com/GitoxideLabs/gitoxide/commit/1238c01ed7f26f5e7fabf58c79e6f9a39889459a))
   - Merge pull request #3220 from GitoxideLabs/trust-in-CLI ([`689a724`](https://github.com/GitoxideLabs/gitoxide/commit/689a72495f618743599e5e2ba65f278b98079d33))

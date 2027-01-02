@@ -5,13 +5,175 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.70.0 (2027-01-02)
+
+### Bug Fixes
+
+- <csr-id-c31fdc0b81350c151874161edcb78b8a1d4af591/> honor absolute and relative shallow depths in V0 and V1
+  <!-- agent -->
+  An advertised `deepen-relative` capability was sent with the first
+  `want` even for `Shallow::DepthAtRemote(1)`. Git's `upload-pack` measured
+  from the client's shallow boundary, so a fresh clone with no boundary
+  could silently download the whole history. `Shallow::Deepen(1)` also
+  sent a standalone `deepen-relative` line, which V0/V1 servers reject.
+  The original report came from shallow cloning for a repository scanner
+  and was independently encountered by John Ott in PR #3315.
+  
+  Enable relative depth only on an explicit request. Attach it to the
+  first `want` when preparing a V0/V1 request, even if the caller selects
+  relative depth after adding the want. Keep the V2 argument in its own
+  packet line.
+  
+  Git 2.54.0 (Apple Git-157) traced `clone --depth=1` without the
+  capability and `fetch --deepen=1` with the capability on the first want
+  in V0/V1. See Git `566b6997dd` in `fetch-pack.c` and `upload-pack.c`.
+  The blocking and async `gix-protocol` suites passed after the two new
+  wire assertions failed on the baseline as expected. Cloning and
+  relative deepening through `gix` against local `git upload-pack` also
+  matched Git's one-commit and two-commit history counts.
+  
+  Supersedes https://github.com/GitoxideLabs/gitoxide/pull/3315
+- <csr-id-0b9d33c38d39d33381fe21f099e9dc404b2a6f0e/> avoid overwriting shallow changes made during fetch
+  <!-- agent -->
+  A fetch that did not request a shallow change may acquire the lock
+  only after the remote sends a shallow update. Another writer can
+  change the local `shallow` file during negotiation, making the boundary
+  used for negotiation stale.
+  
+  Record the stamp from the same handle used to decode the boundary.
+  After acquiring a late lock, compare that stamp with the current one
+  and abort on a mismatch instead of overwriting a concurrent change.
+  Fetches that already hold the lock keep their existing behavior.
+- <csr-id-d9d68bdcdfda610d7efdcdf9afb14cbe2b26ebb2/> send all V1 `want` lines before `shallow` and `deepen` lines.
+  `fetch()` adds `shallow` and `deepen*` arguments before the wants, and
+  `Arguments::send()` then only swapped the *first* `want` to the front for
+  protocol V0/V1. With more than one want, which a clone always has
+  (`HEAD` and the branch it points to), the request became
+  
+  ```
+  want <id> <capabilities>
+  deepen 1
+  want <id>
+  0000
+  done
+  ```
+  
+  The V1 grammar is `want-list *shallow-line *1depth-request [filter-request] flush-pkt`
+  (see `gitprotocol-pack`), which is also the order `git` uses.
+  `git upload-pack` accepts lines in any order, so this went unnoticed with
+  GitHub and `git http-backend`, but Azure DevOps Services rejects such a request
+  with HTTP 400, which made every shallow clone from it fail.
+  
+  Now the arguments are sorted stably before sending, in grammar order:
+  all wants (the first one still carrying the capabilities), `shallow` lines,
+  the `deepen*` lines in the order they were added, and `filter` last.
+  As stateless transports resend the retained arguments in each round,
+  every round uses this order.
+  
+  `haves_and_wants_for_clone` and `haves_and_wants_for_fetch_stateless` now add
+  `deepen` (and `filter`) before multiple wants, like `fetch()` does.
+  
+  The expectation of `response::v1::arguments::all` changes as it encoded
+  the previous behaviour, where the swap moved the `shallow` line behind
+  the `deepen*` lines.
+- <csr-id-d9cca857f7bd5a6204a30bc56c457bc853a1f8e7/> use the advertised hash kind for shallow IDs
+  <!-- agent -->
+  Trimming the whole `shallow` argument before decoding made the hash kind
+  depend on the length of the remaining bytes. Git instead reads a fixed-width
+  ID and ignores the suffix, even when the suffix is not whitespace.
+  
+  Resolve `object-format` before parsing v1 shallow advertisements and default
+  to SHA-1 when the server omits it. Decode only the digits required by that
+  format. Cover SHA-1 and SHA-256 in both blocking and async clients.
+- <csr-id-301226115d3ba1c8c3924c5e3e564786f9e07079/> preserve whitespace bytes in advertised refs
+  <!-- agent -->
+  Git chomps one optional final LF on text packets. Trimming the whole line can
+  change valid v0/v1 or v2 ref names, break pairing with peeled tags, or change
+  the target of a v2 symref. Keep the payload intact while retaining existing
+  tolerance for shallow object IDs.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-c5fcb51c2b92760729a834e7009e5b633e74baa4/> use the negotiated hash width for fetch shallow IDs
+  <!-- agent -->
+  Git's `get_oid_hex()` reads exactly the negotiated hash width in both
+  legacy fetch responses and V2 `shallow-info`, without examining the
+  remaining packet bytes. Trimming and inferring the hash from the full
+  line can misread a SHA-1 ID with a hex suffix as SHA-256. In V0/V1 it
+  can also mistake a malformed shallow update for the beginning of a pack.
+  
+  Decode `shallow` and `unshallow` from packet bytes, report malformed
+  IDs as corruption, and preserve V2 sideband handling and the unread
+  pack. Regression tests cover both hashes, arbitrary suffix bytes,
+  short and invalid IDs, and progress delivery.
+- <csr-id-4f0a09bd59b5348771bf9df7d80a041e0d11cb9c/> preserve shallow boundaries during ordinary fetch
+  This is probably more of a quick fix, and the full history search is a potential
+  high cost to pay, but that payment is due only rarely I think, so it should be fine.
+  Git also does things differently and fetches the pack first, then does something clever
+  that might be faster, but I like not having to fetch a pack just to reject it later.
+  
+  <!-- agent -->
+  `Shallow::NoChange` now preserves the local shallow boundary. A fetch
+  that requires a different boundary returns a validation error. A shallow
+  source can still advertise roots whose ancestry the client already has.
+  
+  Initial clones can accept the source's boundary, and explicit depth
+  changes remain available. Callers constructing `fetch::Options`
+  must set `accept_shallow_remote` to `false` for ordinary fetches.
+  
+  Git's `fetch-pack.c::update_shallow()` and `t/t5537-fetch-shallow.sh`
+  at `f7de8145694` distinguish shallow clones from ordinary fetches.
+  The regression checks both supported protocol versions and both I/O
+  modes with and without the remote boundary's history available locally.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 21 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 7 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 1 unique issue was worked on: [#3247](https://github.com/GitoxideLabs/gitoxide/issues/3247)
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **[#3247](https://github.com/GitoxideLabs/gitoxide/issues/3247)**
+  - Send all V1 `want` lines before `shallow` and `deepen` lines. ([`d9d68bd`](https://github.com/GitoxideLabs/gitoxide/commit/d9d68bdcdfda610d7efdcdf9afb14cbe2b26ebb2))
+- **Uncategorized**
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3319 from GitoxideLabs/v1-protocol-fix ([`ed44444`](https://github.com/GitoxideLabs/gitoxide/commit/ed444444212b17336639473bf5081c4d1316512a))
+  - Honor absolute and relative shallow depths in V0 and V1 ([`c31fdc0`](https://github.com/GitoxideLabs/gitoxide/commit/c31fdc0b81350c151874161edcb78b8a1d4af591))
+  - Merge pull request #2853 from GitoxideLabs/odb-parallelism ([`9fd2e0d`](https://github.com/GitoxideLabs/gitoxide/commit/9fd2e0d934d4e38eb26c27fc2b14f18768aa7be8))
+  - Merge pull request #3249 from OlegStotsky/fix-vanished-loose-refs ([`c195542`](https://github.com/GitoxideLabs/gitoxide/commit/c195542db4029da599fe98abc59a679fa00e0979))
+  - Avoid overwriting shallow changes made during fetch ([`0b9d33c`](https://github.com/GitoxideLabs/gitoxide/commit/0b9d33c38d39d33381fe21f099e9dc404b2a6f0e))
+  - Merge pull request #3248 from sagi-qryptonite/fix-v1-want-order ([`2ec2b38`](https://github.com/GitoxideLabs/gitoxide/commit/2ec2b38e55a8d3b9a422616c80ad5b550139d9e5))
+  - Merge pull request #3253 from pengzh1/fix/mailmap-keep-non-ascii-whitespace ([`9615ec5`](https://github.com/GitoxideLabs/gitoxide/commit/9615ec504d7295719961fd16918637f55c84e5a1))
+  - Use the negotiated hash width for fetch shallow IDs ([`c5fcb51`](https://github.com/GitoxideLabs/gitoxide/commit/c5fcb51c2b92760729a834e7009e5b633e74baa4))
+  - Use the advertised hash kind for shallow IDs ([`d9cca85`](https://github.com/GitoxideLabs/gitoxide/commit/d9cca857f7bd5a6204a30bc56c457bc853a1f8e7))
+  - Preserve whitespace bytes in advertised refs ([`3012261`](https://github.com/GitoxideLabs/gitoxide/commit/301226115d3ba1c8c3924c5e3e564786f9e07079))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Merge pull request #3240 from GitoxideLabs/validate-pack-offsets-on-lookup ([`5f8e26f`](https://github.com/GitoxideLabs/gitoxide/commit/5f8e26f31a49b393e4357eb5109bf8d2ac196d8a))
+  - Merge pull request #3236 from GitoxideLabs/fix-gix-protocol ([`9abb531`](https://github.com/GitoxideLabs/gitoxide/commit/9abb53183a296185fc4e98376bc4ab895f39c2fe))
+  - Preserve shallow boundaries during ordinary fetch ([`4f0a09b`](https://github.com/GitoxideLabs/gitoxide/commit/4f0a09bd59b5348771bf9df7d80a041e0d11cb9c))
+  - Merge pull request #3233 from GitoxideLabs/publish-testtools ([`06ab439`](https://github.com/GitoxideLabs/gitoxide/commit/06ab439f13287279415a032f3128eb9395a6bb7e))
+  - Keep `gix` and `gix-protocol` docs valid without networking ([`b67b640`](https://github.com/GitoxideLabs/gitoxide/commit/b67b6403bcaefa562e1119d94332a112a98129b3))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.69.0 (2026-11-22)
 
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 16 commits contributed to the release.
+- 17 commits contributed to the release.
 - 31 days passed between releases.
 - 0 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -23,6 +185,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3028 from GitoxideLabs/repo-sharing-permissions ([`a77e8d4`](https://github.com/GitoxideLabs/gitoxide/commit/a77e8d4170486d8c098faa58ab0774b1eb2a2e85))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))

@@ -5,6 +5,176 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.68.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-b9656c10a4672e876294b3566694632b02ecba4d/> give `signature` a single summary
+  `rustdoc` joins documentation from where a module is declared with
+  documentation in its own file, without a paragraph break. The page
+  therefore opened with two overlapping summaries. Combine them, keeping
+  the note on what needs the `signature` feature.
+
+### Bug Fixes
+
+- <csr-id-583d4d640098309454b554395f54282fd63480a6/> find trailers above comments and conflicts like Git
+  When concluding a merge or cherry-pick with conflicts, a list of these can
+  remain at the end of the commit message, below the trailers. It starts with
+  `# Conflicts:`, or with `Conflicts:` in older versions of Git. Git ignores
+  both when looking for trailers, along with any other comment.
+  
+  `gix-object` took the list for the last paragraph instead, with two effects:
+  
+  - A `# Conflicts:` list hid the trailers above it, for example the
+    `Co-authored-by` in `sharkdp/bat@71701411`.
+  - A `Conflicts:` list was returned as a trailer itself, with the conflicting
+    paths as its value.
+  
+  The results of `BodyRef::trailers()` were compared to those of
+  `git log --format='%(trailers:only,unfold)'` for all 127,631 commits of `bat`,
+  `cargo`, `neovim`, `rustdesk`, `tauri` and `zed`. Previously 22 of them were
+  different, now none are. In four of these, all in `cargo`, a Markdown heading
+  like `### Additional information` ends the message. As Git considers it a
+  comment, the paragraph above can now be parsed as trailers, too.
+  
+  Scissors lines, which Git also looks for, remain unsupported. `git commit`
+  removes them, none of these commits has one, and searching the whole body for
+  them doubled the time it takes to parse trailers.
+- <csr-id-9d452e960551c6f1e48ca7c40d35cbc92d907e48/> detect embedded trailer paragraphs in message blocks
+  <!-- agent -->
+  Tix renders commit metadata through `BodyRef::message_blocks()`. In commit
+  `7f7eb23f065dc3a88e8e0f6560aef3d169d89a8c`, `Reqwest-Patch` and `Reqwest-PR`
+  precede the original source message, so the iterator's final-footer starting
+  point left both entries in the body. It also skipped earlier trailer groups
+  when concatenated messages ended with another valid footer.
+  
+  Scan every paragraph using the existing Git trailer-block heuristic, and retain
+  that decision across contiguous trailer runs separated by prose. Preserve raw
+  message whitespace and line endings, and keep generic trailer-like lines in
+  rejected paragraphs as message text. `trailers()` and `without_trailer()` retain
+  their existing footer-only behavior and CRLF normalization.
+  
+  Add regression coverage for embedded metadata with LF and CRLF, with and without
+  a final footer. Compare paragraph decisions and unfolded LF values against
+  isolated `git interpret-trailers --parse` invocations, including the recognized
+  prefix threshold, continuation lines, cherry-pick markers, and non-UTF-8 values.
+- <csr-id-dbf66bd0e0d546defcb2d282ce884e5975f30565/> read headers without a message separator
+  Performance seems to suffer a tiny bit, but I guess it's alright since
+  correctness is preferred.
+  
+  <!-- agent -->
+  Git accepts commits and annotated tags that end after a complete header
+  line. The generated-object comparison in
+  https://github.com/GitoxideLabs/gitoxide/pull/3370 found objects that Git
+  writes and reads but that Gitoxide rejects with `object parsing failed`.
+  
+  Find the first empty LF line or the end of the header block. Continue
+  decoding named commit fields across ignored lines, including an encoding
+  field preceded by unnamed lines. Preserve later encoding fields among
+  the extra headers so their order and continuations survive rewriting.
+  Require LF termination and reject NUL when reading or writing headers.
+  Extract an intact signature field while keeping every other byte in the
+  signed payload. Allow empty encoding
+  values on writes and preserve newline-only tag bodies when re-encoding.
+  
+  See `fsck.c::verify_headers()`, `ref-filter.c::find_subpos()` and
+  `commit.c::find_commit_header()` in Git at `566b6997dd4`. The fixture
+  uses Git 2.54.0 (Apple Git-157) to write objects, check them with
+  `git fsck --strict`, and record message contents and the declared
+  encoding. The boundary regressions fail before their fixes and pass
+  afterward.
+  
+  Document retaining original bytes for exact copies of noncanonical
+  objects. The `gix-object` suite passes with SHA-1 and SHA-256 fixtures,
+  with 189 tests and two doctests per run. Formatting and Clippy pass.
+  
+  | Benchmark | Parent (ns/op) | `e6dce38` (ns/op) | Time change |
+  |---|---:|---:|---:|
+  | Signed commit decode | 411.2 | 410.2 | −0.2% |
+  | Signed commit iteration | 447.5 | 452.1 | +1.0% |
+  | Commit message lookup | 238.6 | 235.4 | −1.3% |
+  | Commit signature extraction | 458.3 | 458.9 | +0.1% |
+  | Signed tag decode | 154.5 | 158.4 | +2.5% |
+  | Signed tag iteration | 169.9 | 173.8 | +2.3% |
+  | Tree decode | 58.6 | 58.7 | +0.2% |
+  | Tree iteration | 39.5 | 39.8 | +0.7% |
+  | Tree editor, small | 1,526.3 | 1,535.4 | +0.6% |
+  | Tree editor, deeply nested | 4,655.1 | 4,674.7 | +0.4% |
+  | Tree cursor, small | 1,620.4 | 1,631.1 | +0.7% |
+  | Tree cursor, deeply nested | 1,748.9 | 1,778.7 | +1.7% |
+  
+  These are averages of two Criterion passes with reversed run order and 40 samples per case, using the same SHA-1 fixtures and optimized builds on Apple Silicon. Individual tree control runs varied by up to 3%, so the small deltas are specific to this run. [Per-run estimates and confidence intervals](/tmp/gitoxide-object-bench.EpyvpJvG/results/estimates.tsv)
+- <csr-id-7cba2dcb6ab8dc24b57aaed1db1cf0f023735fe5/> match Git whitespace handling in commit summaries
+  <!-- agent -->
+  Match `git log --format=%s` by skipping initial blank lines and ending the
+  subject at the first blank line after content. Trim only trailing Git whitespace
+  from each subject line so indentation, no-break spaces, and form feeds remain
+  part of the subject.
+- <csr-id-ef7872976a42a5c27ad661585f4863f010096c4a/> preserve significant whitespace in commit trailers
+  <!-- agent -->
+  Unicode trimming can change a trailer value before its identity is used for
+  attribution. Match `git interpret-trailers --parse`: trim Git whitespace at the
+  edges of the value, and replace an internal LF and its following indentation
+  with one space without dropping the bytes before the LF.
+
+### Performance
+
+- <csr-id-e1339bcca052bc506951c848c2d5168cb33ce519/> validate hex object ids without an early exit
+- <csr-id-5c4cb2e41c4aee7b2edfdbb279a29dbb3f617d61/> find the trailer block without collecting all body lines
+  `trailer_block_start()` only looks at the last paragraph of the body, but it
+  first collected every line into a `Vec`. Walk the lines from the end with
+  `lines_with_terminator().rev()` instead, which avoids the allocation and stops
+  at the first separating blank line.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-902cc44bca0fc466b33983aa87a6c98cf3761a74/> match Git commit message body boundaries
+  <!-- agent -->
+  A whitespace-only separator could end `summary()` without ending `MessageRef::title`.
+  In that case, the lines after the separator appeared in neither the summary nor the body.
+  
+  Use Git whitespace to find the title and body, and preserve the body bytes once it starts.
+  Compare `MessageRef::body` byte-for-byte with Git’s `%b`, including mixed line endings,
+  blank separators, and trailing whitespace.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 19 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 9 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3422 from EliahKagan/claude/undoubled-module-docs ([`47eca4e`](https://github.com/GitoxideLabs/gitoxide/commit/47eca4ec75fb346c06549b38ba644ff312f7c5ea))
+  - Give `signature` a single summary ([`b9656c1`](https://github.com/GitoxideLabs/gitoxide/commit/b9656c10a4672e876294b3566694632b02ecba4d))
+  - Merge pull request #3388 from ryrk1020/trailers-above-conflicts ([`1535906`](https://github.com/GitoxideLabs/gitoxide/commit/153590659045aa08424a724401564cc4e94bc9d4))
+  - Review ([`5234a14`](https://github.com/GitoxideLabs/gitoxide/commit/5234a14702bd99676dd603b15316623926e4f1ff))
+  - Find trailers above comments and conflicts like Git ([`583d4d6`](https://github.com/GitoxideLabs/gitoxide/commit/583d4d640098309454b554395f54282fd63480a6))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Detect embedded trailer paragraphs in message blocks ([`9d452e9`](https://github.com/GitoxideLabs/gitoxide/commit/9d452e960551c6f1e48ca7c40d35cbc92d907e48))
+  - Merge pull request #3374 from GitoxideLabs/object-parsing-fix ([`6e50eb1`](https://github.com/GitoxideLabs/gitoxide/commit/6e50eb1dd3aa774570fb193cbcf774c3e04a4776))
+  - Read headers without a message separator ([`dbf66bd`](https://github.com/GitoxideLabs/gitoxide/commit/dbf66bd0e0d546defcb2d282ce884e5975f30565))
+  - Merge pull request #2853 from GitoxideLabs/odb-parallelism ([`9fd2e0d`](https://github.com/GitoxideLabs/gitoxide/commit/9fd2e0d934d4e38eb26c27fc2b14f18768aa7be8))
+  - Merge pull request #3253 from pengzh1/fix/mailmap-keep-non-ascii-whitespace ([`9615ec5`](https://github.com/GitoxideLabs/gitoxide/commit/9615ec504d7295719961fd16918637f55c84e5a1))
+  - Match Git commit message body boundaries ([`902cc44`](https://github.com/GitoxideLabs/gitoxide/commit/902cc44bca0fc466b33983aa87a6c98cf3761a74))
+  - Match Git whitespace handling in commit summaries ([`7cba2dc`](https://github.com/GitoxideLabs/gitoxide/commit/7cba2dcb6ab8dc24b57aaed1db1cf0f023735fe5))
+  - Preserve significant whitespace in commit trailers ([`ef78729`](https://github.com/GitoxideLabs/gitoxide/commit/ef7872976a42a5c27ad661585f4863f010096c4a))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Merge pull request #3258 from g4lb/perf/gix-object-trailers-hex ([`55b8042`](https://github.com/GitoxideLabs/gitoxide/commit/55b8042cb50039bb78609ed8c3ab4952b6336980))
+  - Validate hex object ids without an early exit ([`e1339bc`](https://github.com/GitoxideLabs/gitoxide/commit/e1339bcca052bc506951c848c2d5168cb33ce519))
+  - Find the trailer block without collecting all body lines ([`5c4cb2e`](https://github.com/GitoxideLabs/gitoxide/commit/5c4cb2e41c4aee7b2edfdbb279a29dbb3f617d61))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.67.0 (2026-11-22)
 
 ### New Features
@@ -76,7 +246,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 15 commits contributed to the release.
+- 16 commits contributed to the release.
 - 31 days passed between releases.
 - 3 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -88,6 +258,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3230 from GitoxideLabs/allocation-free-ref-iteration ([`732cc15`](https://github.com/GitoxideLabs/gitoxide/commit/732cc157a1481fe9180fa30d926ad2dcf0a8d5d6))
   - Skip unfolding headers when reading commit messages ([`5fed933`](https://github.com/GitoxideLabs/gitoxide/commit/5fed933ad17d2ab290957c6af4c4f180d06ad5c3))

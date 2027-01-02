@@ -5,13 +5,163 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.61.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-cafababd1358f6aa8eb4799f50e67f7327942cbf/> give `add`, `remove` and `sparse` one summary each
+  `rustdoc` joins documentation from where a module is declared with
+  documentation in its own file, without a paragraph break. Each page
+  therefore opened with two overlapping summaries. Combine them in each
+  module's own file.
+
+### New Features
+
+- <csr-id-ee05d88011c63d3edc4d65f57c0b313994789338/> keep linked checkouts connected during repository relocation
+  The functionality basically allows to move any worktree (linked or main)
+  while maintaining the git-links to point to the new locations.
+  
+  Not supporting submodules is merely to keep it simple now, not because
+  there is a technical hurdle.
+  
+  <!-- agent -->
+  Moving the common Git directory can break links in both directions.
+  Share link generation with worktree creation, lock each file before
+  reading it, and apply `core.sharedRepository` to replacement files.
+  Let the caller perform the move so it can stage a nested relocation.
+  
+  Installing each replacement releases its lock before the repository
+  moves. If the move fails, reacquire each lock and attempt to restore
+  the original contents and permissions only if the file still contains
+  the bytes we installed. This protects intervening content edits, not
+  permission-only changes. The operation is not crash-atomic.
+  
+  The `tests@windows-x86_64` and `tests@windows-aarch64` jobs failed
+  because replacing an existing file with the checkout directory could
+  succeed on Windows. Return an I/O error from the move callback so the
+  test always verifies link rollback and a successful retry. All three
+  relocation tests passed with generated fixtures on macOS.
+- <csr-id-c104519f2f051e2f8a379396c5f7e09e052fedfd/> expose indexed rule paths and blob IDs
+  <!-- agent -->
+  An ignore stack may need indexed blobs after its repository handle has
+  been dropped. Expose the stack's `id_mappings()` as a borrowed slice so
+  callers can collect those blobs before retaining the stack.
+- <csr-id-f495cc19e5d65a0835143bddb62ed8a741e3fc04/> allow index-only attributes for selected paths
+  <!-- agent -->
+  An incremental checkout should honor local edits to `.gitattributes`
+  files outside the selection. When the selection includes an attribute
+  file, its target rules need to apply before checkout updates the
+  worktree copy.
+  
+  Add `Attributes::use_worktree_except_for()` to prefer worktree
+  attributes and read selected `.gitattributes` files exclusively from
+  index ID mappings. A selected path with no mapping contributes no
+  rules, so a file scheduled for removal stops affecting checkout
+  while its worktree copy is still present.
+
+### Bug Fixes
+
+- <csr-id-325619968312c4aa7866cc6af6f97e5e1025222f/> preserve protected contents during cleanup
+  <!-- agent -->
+  An ordinary ignore rule inside a precious directory could make
+  `gix clean -x` offer files that require `-p`. Keep precious protection
+  inherited and allow more specific rules to add it inside expendable
+  directories. Preserve Git's first excluded ancestor for ordinary ignore
+  status.
+  
+  Once nested entries can have different ignore kinds, a directory can
+  collapse for cleanup when both kinds are selected. Preserve each kind's
+  protection when only one is selected. Treat registered linked checkouts
+  as protected even inside opaque repositories.
+  
+  A registered checkout can be reached through a symlink or stored under
+  a different case spelling. Resolve checkout paths before classifying
+  their containment and use the filesystem's case rules, as Git does
+  when looking up a registered worktree by path.
+  
+  Document the registered checkout paths a caller must supply for
+  deletion walks. Status forwards the caller's walk options for reporting.
+- <csr-id-9b1b312c1f3c0be0711d0d638f3d7dfcd367a9b8/> discard partial pattern state after a failed directory push
+  <!-- agent -->
+  A failed ignore read could leave an ancestor match active for later
+  lookups. In a combined stack, a failed pattern read could also leave
+  attribute names and macros registered for a directory the path stack
+  never entered.
+  
+  Read ignore patterns first and pop their state if the attribute read
+  fails. Read both root attribute sources before registering either, then
+  register `info/attributes` last so its macros take precedence.
+  
+  Mark a directory active in `gix-fs` only after both delegate callbacks
+  succeed. Keep the last successful directory available for a retry or
+  sibling lookup. Cover failed root initialization, terminal entries
+  promoted to directories, and failures in either pattern source.
+- <csr-id-4da1342499e274be4d7b398c98a36e1d809d6202/> give `info/attributes` precedence at every depth
+  Loading `$GIT_DIR/info/attributes` onto the directory stack let a
+  descendant `.gitattributes` override it. Keep it in a separate group
+  and search it before directory and global rules. Load the root list
+  once: looking up the empty path before the first file must not put
+  root macro definitions back above those from `info/attributes`.
+  
+  An `Outcome` created before the stack reads local attribute files can
+  also retain an obsolete macro expansion if a definition changes but
+  the number of names does not. Identify the metadata snapshot with a
+  shared token that detaches on mutation. Refresh macro assignments and
+  selected IDs together when an outcome sees different metadata, even
+  when two collections contain the same number of names.
+  
+  Compare worktree and index-backed lookups to `git check-attr` across
+  directory transitions, including an index without a root attribute file.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 23 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 7 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Merge pull request #3436 from krlvi/fix-config-flush ([`08d70db`](https://github.com/GitoxideLabs/gitoxide/commit/08d70db7730e3424fed44ea52744a446133bd4d5))
+  - Merge pull request #3422 from EliahKagan/claude/undoubled-module-docs ([`47eca4e`](https://github.com/GitoxideLabs/gitoxide/commit/47eca4ec75fb346c06549b38ba644ff312f7c5ea))
+  - Give `add`, `remove` and `sparse` one summary each ([`cafabab`](https://github.com/GitoxideLabs/gitoxide/commit/cafababd1358f6aa8eb4799f50e67f7327942cbf))
+  - Merge pull request #3376 from GitoxideLabs/ein-organise-fix ([`5bfba9e`](https://github.com/GitoxideLabs/gitoxide/commit/5bfba9e7ba5f4436f4b269a409d5a7187c02884f))
+  - Keep linked checkouts connected during repository relocation ([`ee05d88`](https://github.com/GitoxideLabs/gitoxide/commit/ee05d88011c63d3edc4d65f57c0b313994789338))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Expose indexed rule paths and blob IDs ([`c104519`](https://github.com/GitoxideLabs/gitoxide/commit/c104519f2f051e2f8a379396c5f7e09e052fedfd))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Upgrade `dua-core`, `rusqlite`, and the HTTP/3 dependencies ([`20a1424`](https://github.com/GitoxideLabs/gitoxide/commit/20a1424ef6a6b609fe02ebe2dad6e509f225bd51))
+  - Merge pull request #3314 from GitoxideLabs/supersede-3287 ([`d66464e`](https://github.com/GitoxideLabs/gitoxide/commit/d66464e8fd8a7d53b361622e1e810b41b990fcd6))
+  - Allow index-only attributes for selected paths ([`f495cc1`](https://github.com/GitoxideLabs/gitoxide/commit/f495cc19e5d65a0835143bddb62ed8a741e3fc04))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Review ([`797bdfd`](https://github.com/GitoxideLabs/gitoxide/commit/797bdfdbc958423c4f5a9cb0725edee63320b067))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Preserve protected contents during cleanup ([`3256199`](https://github.com/GitoxideLabs/gitoxide/commit/325619968312c4aa7866cc6af6f97e5e1025222f))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Discard partial pattern state after a failed directory push ([`9b1b312`](https://github.com/GitoxideLabs/gitoxide/commit/9b1b312c1f3c0be0711d0d638f3d7dfcd367a9b8))
+  - Review ([`44cfac6`](https://github.com/GitoxideLabs/gitoxide/commit/44cfac672056ea7ae8962405a38f1ba5a60d67a9))
+  - Give `info/attributes` precedence at every depth ([`4da1342`](https://github.com/GitoxideLabs/gitoxide/commit/4da1342499e274be4d7b398c98a36e1d809d6202))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.60.0 (2026-11-22)
 
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 14 commits contributed to the release.
+- 15 commits contributed to the release.
 - 31 days passed between releases.
 - 0 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -23,6 +173,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3028 from GitoxideLabs/repo-sharing-permissions ([`a77e8d4`](https://github.com/GitoxideLabs/gitoxide/commit/a77e8d4170486d8c098faa58ab0774b1eb2a2e85))
   - Merge pull request #3191 from GitoxideLabs/notify-and-more ([`ab7c5dc`](https://github.com/GitoxideLabs/gitoxide/commit/ab7c5dc0596943b42fe9294813a8cdc0383c403a))

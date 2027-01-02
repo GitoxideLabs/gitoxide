@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-blame"
-version = "0.21.0"
+version = "0.22.0"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 license = "MIT OR Apache-2.0"
 description = "A crate of the gitoxide project dedicated to implementing a 'blame' algorithm"
@@ -18,16 +18,16 @@ sha1 = ["gix-hash/sha1"]
 sha256 = ["gix-hash/sha256"]
 
 [dependencies]
-gix-error = { version = "^0.5.3", path = "../gix-error" }
-gix-revision = { version = "^0.53.0", path = "../gix-revision", default-features = false }
-gix-trace = { version = "^0.3.2", path = "../gix-trace" }
-gix-date = { version = "^0.19.0", path = "../gix-date" }
-gix-diff = { version = "^0.71.0", path = "../gix-diff", default-features = false, features = [
+gix-error = { version = "^0.5.4", path = "../gix-error" }
+gix-revision = { version = "^0.54.0", path = "../gix-revision", default-features = false }
+gix-trace = { version = "^0.3.3", path = "../gix-trace" }
+gix-date = { version = "^0.20.0", path = "../gix-date" }
+gix-diff = { version = "^0.72.0", path = "../gix-diff", default-features = false, features = [
     "blob",
 ] }
-gix-object = { version = "^0.67.0", path = "../gix-object" }
-gix-hash = { version = "^0.29.0", path = "../gix-hash" }
-gix-worktree = { version = "^0.60.0", path = "../gix-worktree", default-features = false, features = [
+gix-object = { version = "^0.68.0", path = "../gix-object" }
+gix-hash = { version = "^0.30.0", path = "../gix-hash" }
+gix-worktree = { version = "^0.61.0", path = "../gix-worktree", default-features = false, features = [
     "attributes",
 ] }
 

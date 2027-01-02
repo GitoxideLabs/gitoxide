@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "gitoxide"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "anstream",
  "clap",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "gitoxide-core"
-version = "0.65.0"
+version = "0.66.0"
 dependencies = [
  "async-io",
  "async-net",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "gix"
-version = "0.91.1"
+version = "0.92.0"
 dependencies = [
  "async-std",
  "bitflags 2.13.2",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "gix-actor"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "gix-archive"
-version = "0.40.0"
+version = "0.41.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "gix-attributes"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "bstr",
  "criterion",
@@ -1755,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "gix-blame"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "criterion",
  "gix-date",
@@ -1780,14 +1780,14 @@ dependencies = [
 
 [[package]]
 name = "gix-chunk"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "gix-error",
 ]
 
 [[package]]
 name = "gix-command"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "bstr",
  "gix-error",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "gix-commitgraph"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "gix-config"
-version = "0.63.0"
+version = "0.64.0"
 dependencies = [
  "bstr",
  "bytesize",
@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "gix-config-value"
-version = "0.21.2"
+version = "0.22.0"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "gix-credentials"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "gix-date"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "gix-diff"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "bstr",
  "criterion",
@@ -1933,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "gix-dir"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "bstr",
  "gix-dir",
@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "gix-discover"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "bstr",
  "defer",
@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "gix-encoding"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "document-features",
  "gix-error",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "gix-error"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "bstr",
@@ -2000,7 +2000,7 @@ version = "0.0.0"
 
 [[package]]
 name = "gix-filter"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "bstr",
  "gix-attributes",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "gix-fsck"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "gix-error",
  "gix-hash",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "gix-fsmonitor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bstr",
  "getrandom 0.4.4",
@@ -2096,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "gix-glob"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "gix-hash"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "gix-hashtable"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "gix-hash",
  "hashbrown 0.17.2",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "gix-ignore"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "gix-imara-diff"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "arbitrary",
  "bstr",
@@ -2170,7 +2170,7 @@ dependencies = [
 
 [[package]]
 name = "gix-index"
-version = "0.59.0"
+version = "0.60.0"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "gix-macros"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "gix-mailmap"
-version = "0.36.2"
+version = "0.37.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "gix-merge"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "arbitrary",
  "bstr",
@@ -2285,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "gix-negotiate"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "bitflags 2.13.2",
  "gix-commitgraph",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "gix-note"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "gix-error",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "gix-notify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel 2.5.0",
  "dispatch2",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "gix-object"
-version = "0.67.0"
+version = "0.68.0"
 dependencies = [
  "bstr",
  "criterion",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "gix-odb"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "arc-swap",
  "crc32fast",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "gix-pack"
-version = "0.78.0"
+version = "0.79.0"
 dependencies = [
  "bstr",
  "clru",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "gix-packetline"
-version = "0.24.2"
+version = "0.24.3"
 dependencies = [
  "async-std",
  "bstr",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "gix-parallel"
-version = "0.50.2"
+version = "0.51.0"
 dependencies = [
  "crossbeam-channel",
  "document-features",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "gix-path"
-version = "0.14.2"
+version = "0.15.0"
 dependencies = [
  "bstr",
  "dunce",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "gix-pathspec"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "gix-prompt"
-version = "0.19.2"
+version = "0.20.0"
 dependencies = [
  "expectrl",
  "gix-command",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "gix-protocol"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "async-std",
  "async-trait",
@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "gix-quote"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "bstr",
  "gix-error",
@@ -2570,7 +2570,7 @@ version = "0.0.0"
 
 [[package]]
 name = "gix-ref"
-version = "0.70.0"
+version = "0.71.0"
 dependencies = [
  "criterion",
  "document-features",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "gix-refspec"
-version = "0.48.0"
+version = "0.49.0"
 dependencies = [
  "bstr",
  "gix-error",
@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "gix-revision"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "gix-revwalk"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "bitflags 2.13.2",
  "gix-commitgraph",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "gix-sec"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "bitflags 2.13.2",
  "document-features",
@@ -2726,7 +2726,7 @@ version = "0.0.0"
 
 [[package]]
 name = "gix-shallow"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "gix-error",
  "gix-hash",
@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "gix-status"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "bstr",
  "document-features",
@@ -2768,7 +2768,7 @@ dependencies = [
 
 [[package]]
 name = "gix-submodule"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "bstr",
  "gix-config",
@@ -2802,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "gix-testtools"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "bstr",
  "crc",
@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "gix-tix"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "crossterm",
@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "gix-trace"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "document-features",
  "gix-error",
@@ -2881,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "gix-transport"
-version = "0.63.0"
+version = "0.64.0"
 dependencies = [
  "async-std",
  "async-trait",
@@ -2918,7 +2918,7 @@ dependencies = [
 
 [[package]]
 name = "gix-traverse"
-version = "0.65.0"
+version = "0.66.0"
 dependencies = [
  "bitflags 2.13.2",
  "gix-commitgraph",
@@ -2942,7 +2942,7 @@ version = "0.0.0"
 
 [[package]]
 name = "gix-url"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "assert_matches",
  "bstr",
@@ -2959,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "gix-utils"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "bstr",
  "bytes",
@@ -2978,7 +2978,7 @@ dependencies = [
 
 [[package]]
 name = "gix-validate"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "bstr",
  "gix-error",
@@ -2988,7 +2988,7 @@ dependencies = [
 
 [[package]]
 name = "gix-worktree"
-version = "0.60.0"
+version = "0.61.0"
 dependencies = [
  "bstr",
  "criterion",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "gix-worktree-state"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "bstr",
  "gix-error",
@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "gix-worktree-stream"
-version = "0.40.0"
+version = "0.41.0"
 dependencies = [
  "gix-attributes",
  "gix-error",
@@ -3064,7 +3064,7 @@ dependencies = [
 
 [[package]]
 name = "gix-zlib"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "gix-error",
  "insta",

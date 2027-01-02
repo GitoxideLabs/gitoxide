@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-fsmonitor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -20,20 +20,20 @@ daemon = ["server", "rustix/process", "dep:tempfile"]
 async-tokio = ["dep:tokio", "gix-notify?/async"]
 
 [dependencies]
-gix-command = { version = "^0.12.2", path = "../gix-command" }
-gix-trace = { version = "^0.3.2", path = "../gix-trace" }
-gix-error = { version = "^0.5.3", path = "../gix-error" }
-gix-path = { version = "^0.14.2", path = "../gix-path" }
-gix-packetline = { version = "^0.24.2", path = "../gix-packetline", features = ["blocking-io"] }
-gix-macros = { version = "^0.2.2", path = "../gix-macros" }
+gix-command = { version = "^0.13.0", path = "../gix-command" }
+gix-trace = { version = "^0.3.3", path = "../gix-trace" }
+gix-error = { version = "^0.5.4", path = "../gix-error" }
+gix-path = { version = "^0.15.0", path = "../gix-path" }
+gix-packetline = { version = "^0.24.3", path = "../gix-packetline", features = ["blocking-io"] }
+gix-macros = { version = "^0.2.3", path = "../gix-macros" }
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "io-util", "macros", "process"], optional = true }
 bstr = { version = "1.12.0", default-features = false, features = ["std"] }
 
 getrandom = { version = "0.4", features = ["std"], optional = true }
-gix-notify = { version = "^0.1.0", path = "../gix-notify", optional = true }
+gix-notify = { version = "^0.2.0", path = "../gix-notify", optional = true }
 
-gix-parallel = { version = "^0.50.2", path = "../gix-parallel", features = ["parallel"], optional = true }
-gix-utils = { version = "^0.5.3", path = "../gix-utils", features = ["bstr"], optional = true }
+gix-parallel = { version = "^0.51.0", path = "../gix-parallel", features = ["parallel"], optional = true }
+gix-utils = { version = "^0.6.0", path = "../gix-utils", features = ["bstr"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 tempfile = "3.26.0"

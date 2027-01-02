@@ -5,6 +5,106 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.54.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-2e18b101c29a3464a0ba1f00f35220f975fe0db5/> memoize containment across commit tips
+  <!-- agent -->
+  A ref containment filter asks whether each of many tips reaches one
+  commit. Reusing a graph for pairwise ancestry checks avoids decoding
+  the same commits again, but still traverses shared parent links for
+  each candidate.
+  
+  Scope an iterative depth-first query to one target and memoize its
+  positive and negative answers. Use reliable commit-graph generations
+  to prune, and let callers reuse decoded graph data for new targets.
+  Report missing commits and cycles while keeping completed answers
+  usable after a failed tip.
+  
+  Compare multi-tip results with Git and cover generation pruning and
+  retry after a traversal error.
+- <csr-id-199b7ba3783f6cdaddabd86d0d90ae3f238bec11/> accept `@{p}` as shorthand for `@{push}`
+  <!-- agent -->
+  Git gives the push-tracking selector a short spelling for symmetry with
+  `@{u}`. Accept it case-insensitively using the existing sibling-branch
+  parser so both spellings resolve through the same remote and refspec
+  logic, including a following reflog selector.
+  
+  The parser regressions failed before the fix. The full `gix-revision`
+  test suite and the `gix` sibling-branch tests passed afterward, including
+  the push cases with SHA-256. A build from the pinned upstream Git
+  snapshot resolved both new spellings identically to `@{push}` across
+  the same 60 combinations of configuration, branch, and spelling.
+  Source: `git/git` `72c41c3ee0bc8f0e12f21f0c55bd9d07d19f75f6`
+
+### Bug Fixes
+
+- <csr-id-8be111d758e22e95f57cb46a4efb907ef2c5da2c/> remove redundant merge bases reachable through any parent
+  With skewed or equal commit times, `paint_down_to_common()` can find
+  both a merge base and one of its ancestors. `remove_redundant()` could
+  keep both: after walking a merge commit's first parent, it mistook a
+  successful lookup of that already-visited parent for a new descent and
+  popped the merge commit without checking its remaining parents.
+  
+  Keep the next parent index in each DFS frame. This preserves first-parent
+  traversal and early termination, visits later parents on backtracking,
+  and avoids cloning or rescanning the parent list on every return.
+  
+  Check `merge_base()` against `git merge-base --all` with the redundant
+  ancestor behind the second parent of a merge and the third parent of
+  an octopus merge.
+
+### Changed (BREAKING)
+
+- <csr-id-c17b8d54cf98abbbbdce6ebe5096a1880b16ccc4/> require accuracy options for `ahead_behind_counts()`
+  <!-- agent -->
+  Status spent most of its time walking shared history with
+  `core.commitGraph=false`. Let callers choose whether an exact answer
+  is worth visiting every available ancestor.
+  
+  Pass `ahead_behind_counts::Options { require_exact: true }` as the new
+  last argument to retain the old behavior. `Default::default()` allows
+  Git’s date cutoff without a commit-graph. Seed it with merge bases so a
+  backdated tip cannot spend an extra lookahead step on its own base.
+  
+  With a commit-graph, both settings remain exact. The seven-edge fixture
+  records Git counting a shared root even with a v1 graph, while Gitoxide
+  counts only the tip. Keep the existing `gix` methods exact for now.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 14 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 4 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3466 from GitoxideLabs/ahead-behind-perf ([`2332f04`](https://github.com/GitoxideLabs/gitoxide/commit/2332f04b9d2f419e7dee9e69fe253871d558f555))
+  - Require accuracy options for `ahead_behind_counts()` ([`c17b8d5`](https://github.com/GitoxideLabs/gitoxide/commit/c17b8d54cf98abbbbdce6ebe5096a1880b16ccc4))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Review corrected-date walks and document the old Git truncation bug ([`6d02bc1`](https://github.com/GitoxideLabs/gitoxide/commit/6d02bc1ec56486b986f78d6b54088bfff1a8910b))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Review ([`62df828`](https://github.com/GitoxideLabs/gitoxide/commit/62df8284d69da050822ede797319de4c2bea2065))
+  - Remove redundant merge bases reachable through any parent ([`8be111d`](https://github.com/GitoxideLabs/gitoxide/commit/8be111d758e22e95f57cb46a4efb907ef2c5da2c))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Memoize containment across commit tips ([`2e18b10`](https://github.com/GitoxideLabs/gitoxide/commit/2e18b101c29a3464a0ba1f00f35220f975fe0db5))
+  - Skip redundant graph work in ancestry and merge-base queries ([`302193c`](https://github.com/GitoxideLabs/gitoxide/commit/302193ca39bcc5c6eb02c6d8c10b57a463e8b8d9))
+  - Accept `@{p}` as shorthand for `@{push}` ([`199b7ba`](https://github.com/GitoxideLabs/gitoxide/commit/199b7ba3783f6cdaddabd86d0d90ae3f238bec11))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.53.0 (2026-11-22)
 
 ### New Features
@@ -77,7 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 18 commits contributed to the release.
+- 19 commits contributed to the release.
 - 31 days passed between releases.
 - 4 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 2 unique issues were worked on: [#3098](https://github.com/GitoxideLabs/gitoxide/issues/3098), [#3099](https://github.com/GitoxideLabs/gitoxide/issues/3099)
@@ -93,6 +193,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3099](https://github.com/GitoxideLabs/gitoxide/issues/3099)**
   - Resolve selector anchors as reference names ([`bc73cdf`](https://github.com/GitoxideLabs/gitoxide/commit/bc73cdf89d9118a641c1b63f36db2f62c448ad30))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))
   - Reject missing parents during ancestry queries ([`209072f`](https://github.com/GitoxideLabs/gitoxide/commit/209072f61ef47f55174f0fa7b98a9ca3d0e186e5))

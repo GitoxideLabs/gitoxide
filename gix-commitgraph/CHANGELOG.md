@@ -5,13 +5,129 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.44.0 (2027-01-02)
+
+### Performance
+
+- <csr-id-6f6e3d16f1f217b0b7c3a668f6d768df9e1fd083/> cap exponential probes in commit lookup
+  <!-- agent -->
+  Codex review found that a poor rank estimate could traverse nearly
+  the full exponential phase before bisecting the remaining range.
+  Use at most four exponential steps and switch to bisection as soon
+  as a probe has the same key as the query.
+  
+  Seven paired arm64 release runs with 100,000 clustered IDs measured
+  199.90 to 162.02 ns per hit. In the Git-written graph with 17,743
+  commits, the follow-up changed lookup from 21.60 to 22.82 ns. The
+  original bisection measured 45.56 ns in the earlier comparison.
+  Positions matched and peak RSS differed by at most 0.02 MiB.
+  
+  The commit-graph suite passed with SHA-1 and SHA-256 fixtures. The
+  clustered test now covers 4,096 IDs with the same first eight bytes
+  and a prediction at the start of the bucket.
+- <csr-id-b923923b17a8b284944e89ad48811044ec58d529/> find commits by id from their predicted position
+  Revision walks look up commits by id before reading their parents by
+  position. Bisecting the entire fan-out bucket requires several unrelated
+  reads from the memory-mapped id table for each commit.
+  
+  Estimate the rank within the bucket from the next four bytes of the hash.
+  Probe away from that estimate at exponentially increasing distances, then
+  bisect the remaining interval. This keeps the worst case logarithmic even
+  when the hashes are clustered. Compare the first eight bytes as a
+  big-endian integer and use the full `oid` comparison to break ties.
+  
+  ### Measurements
+  
+  Nanoseconds per visited commit in `gix-traverse` on an Apple M4 Pro,
+  `--release` with thin LTO. Medians of seven interleaved runs; counts and
+  ordered id checksums matched. Git wrote both graphs. The larger history
+  was made with `git fast-import` with a merge every seventh commit.
+  
+  | history | traversal | before | after |
+  |---|---|---:|---:|
+  | 17,514 commits in this repository | `Simple`, breadth first | 109.1 | 82.2 |
+  | 1M commits | `Simple`, breadth first | 346.8 | 262.5 |
+  | 1M commits | `Simple`, by commit time | 361.0 | 281.4 |
+  | 1M commits | `Topo` | 965.1 | 717.7 |
+  
+  The estimate doesn't help every lookup. A hit in a one-commit graph took
+  4.9 ns instead of 4.0 ns. For 100k ids sharing the first eight bytes it
+  took 200 ns instead of 151 ns: neither the rank estimate nor the integer
+  comparison can distinguish these commits.
+
+### Changed (BREAKING)
+
+- <csr-id-bc3f25b1c4806276e32652c999329dd1a2c2c8b7/> expose a chain-wide generation order
+  <!-- agent -->
+  Replace `Graph::generation_numbers_available()` and
+  `Graph::corrected_commit_dates_available()` with `Graph::generation_order()`.
+  Select corrected dates when every layer has v2 data and use topological
+  levels otherwise. Provide `AncestryGeneration` for comparisons and numeric
+  priorities for queues. A v1 cutoff requires computed levels in every layer
+  and an unsaturated level on the individual commit.
+  
+  Use the graph's order in merge-base, ancestry, containment, ahead/behind,
+  and both commit walkers. Keep the secondary v1 bound in v2 walks when the
+  chain supports it. The commit-graph and revwalk APIs return
+  `CorrectedCommitDate`, with `.get()` for the numeric date.
+  
+  Validate corrected dates against the packed timestamps and parent bounds
+  in `Graph::verify_integrity()`. Accept a full-width date above the bound
+  when its low 34 bits match the packed timestamp. Require Git 2.36 to
+  regenerate fixtures that need `GDA2` and use compatible archives on older Git.
+- <csr-id-2540aaa7e867d71d9879d8f5d0dc0ee50dd5f7fc/> replace raw generation numbers with `Generation`
+  Finally the Generation is more than a type-def, which leads to cleaner
+  and more obvious code wherever it was used.
+  
+  <!-- agent -->
+  Generation-based ancestry cutoffs depend on parents having strictly
+  lower generation numbers. Only computed, uncapped version 1 generations
+  provide that guarantee. Put the check on `Generation` so merge-base and
+  hidden-frontier walks use the same bounds.
+  
+  Carry the type from commit-graph decoding and verification through
+  revision walks and traversal metadatay. Keep uncomputed and
+  capped entries distinct from commits outside the commit-graph. Display
+  these states by name and preserve the numeric serde representation.
+  Keep corrected commit dates separate from topological generations in the
+  merge-base queue.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 10 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 4 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3410 from yuxino/fix-rustdoc-redundant-monitor-links ([`4ef6b6f`](https://github.com/GitoxideLabs/gitoxide/commit/4ef6b6f18fa2210e5474b60625531c6784b1557a))
+  - Fix Clippy warnings from Rust 1.101 ([`53fba1b`](https://github.com/GitoxideLabs/gitoxide/commit/53fba1b0584364155257042b97630be2542e0111))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Expose a chain-wide generation order ([`bc3f25b`](https://github.com/GitoxideLabs/gitoxide/commit/bc3f25b1c4806276e32652c999329dd1a2c2c8b7))
+  - Cap exponential probes in commit lookup ([`6f6e3d1`](https://github.com/GitoxideLabs/gitoxide/commit/6f6e3d16f1f217b0b7c3a668f6d768df9e1fd083))
+  - Find commits by id from their predicted position ([`b923923`](https://github.com/GitoxideLabs/gitoxide/commit/b923923b17a8b284944e89ad48811044ec58d529))
+  - Merge pull request #3245 from GitoxideLabs/rust-1.100-alloc ([`82621c6`](https://github.com/GitoxideLabs/gitoxide/commit/82621c6fee3b2fb89c38e5af5859d2c5cd2cf4ac))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Replace raw generation numbers with `Generation` ([`2540aaa`](https://github.com/GitoxideLabs/gitoxide/commit/2540aaa7e867d71d9879d8f5d0dc0ee50dd5f7fc))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.43.0 (2026-11-22)
 
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 10 commits contributed to the release.
+- 11 commits contributed to the release.
 - 31 days passed between releases.
 - 0 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -23,6 +139,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))

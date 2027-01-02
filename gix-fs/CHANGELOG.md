@@ -5,6 +5,171 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.1.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-9781d74d87c755b24884b74bbb682afef1ecef6a/> add `permissions_from_mode()` for portable file creation
+  <!-- agent -->
+  Only Unix can construct `std::fs::Permissions` from a mode, and there is
+  no portable default value. Callers that request a mode would otherwise
+  have to branch on the platform even when the file builder already has
+  suitable defaults.
+  
+  Return the requested permissions on Unix and `None` elsewhere. Leave the
+  umask to the operating system at file creation time.
+- <csr-id-4643cafed2248edd44d3eabb195aec334d06f57e/> add best-effort synchronization
+  <!-- agent -->
+  Platforms and filesystems that reject synchronization can make every
+  selected repository write fail. Let callers opt in to tracing the sync
+  error and continuing the write. Keep errors fatal by default and retain
+  the existing writeout fallback before deciding whether to ignore an error.
+  
+  Accept repeated `core.fsyncMethod` values of `best-effort` and
+  `-best-effort` to set this independently of the selected method. The
+  variant fields extend the unreleased, unstable `FsyncMethod` API.
+- <csr-id-6c2710296abdf28416cf1517c609f957e4885b69/> add file sync methods from `core.fsyncMethod`
+  <!-- agent -->
+  Make the configured durability strategy usable by file writers. Use the
+  platform writeback operation for `writeout-only` and full synchronization
+  for `fsync` and single-file `batch` calls, as Git does outside loose-object
+  batches. Fall back from writeback only when it is unsupported so delayed
+  write failures remain visible to callers.
+- <csr-id-b24374642726ac9bc481c97d486e0a4dabb3380d/> report errors when closing a file
+  <!-- agent -->
+  Git checks for I/O errors from closing a config lock before it renames the
+  lockfile. Provide a consuming `close()` operation so callers can do the same
+  with `std::fs::File`, whose destructor discards those errors.
+- <csr-id-1f718bb5360b8fd420f5998a7439d2ae080c7021/> expose Windows junction classification
+  <!-- agent -->
+  Git for Windows treats directory junctions differently from directory
+  symlinks when reading the worktree. Provide a shared mount-point tag
+  query and a junction policy for operations that inspect a path or
+  validate its components.
+  
+  The tag query opens the reparse point itself, so it works even when the
+  target is missing. If the query cannot confirm a junction, retain the
+  metadata classification. The existing containment helper still rejects
+  junctions.
+- <csr-id-0eb475baba81886aadef3757f812f7047f86463c/> Allow unstamped reads of character devices in `gix-fs
+  Unix character devices can be opened for reading without providing a
+  content stamp. Let snapshot callers opt in to such reads and refresh
+  the contents on each lookup. Required stamp probes distinguish those
+  devices from missing paths and still require regular files.
+  
+  Use the optional-stamp path for shallow snapshots, where reading
+  `/dev/null` naturally yields an empty boundary. Cover unstamped reads,
+  strict stamp rejection, and the resulting revision walk against Git.
+
+### Bug Fixes
+
+- <csr-id-b676cc201536692f674fcc1f782d1a7c9e700418/> remove Windows symlinks according to the link type
+  <!-- agent -->
+  Windows distinguishes file and directory links independently of their
+  targets. Following a target can select the wrong removal operation, and
+  a dangling link should not require trying both operations.
+  
+  Inspect the link itself with `symlink_metadata()` instead. Exercise live,
+  dangling and mismatched links, as well as ordinary directories.
+- <csr-id-457ef80b475dc1d7eec48d80ec6a51c170a61ac8/> return the on-disk spelling of the Windows working directory
+  <!-- agent -->
+  Git for Windows resolves the current directory's on-disk spelling in
+  `mingw_getcwd()`. The path from `std::env::current_dir()` can retain a
+  short name or different casing, causing comparisons with a resolved
+  worktree root to miss a directory inside that worktree.
+  
+  Resolve the path with `gix_path::realpath()` before optional Unicode
+  precomposition. Keep the path from `std::env::current_dir()` if
+  resolution fails. Check the exact directory name with precomposition
+  both disabled and enabled.
+- <csr-id-e583965dde59ebdd03aaf19ffb1022c57a93291b/> push the stack root once after a successful read
+  <!-- agent -->
+  Selecting an empty path or failing to add the first component can leave
+  the stack at the root after the delegate has already pushed it.
+  Repeating that push can duplicate the delegate's directory state.
+  
+  Track the successful root push with the existing directory-state flag
+  and retry it if the delegate returned an error.
+
+### Changed (BREAKING)
+
+- <csr-id-04886302c46550a42c4ff20171e45729a8b3b787/> report `walkdir` 3 file types
+  <!-- agent -->
+  Upgrade to `walkdir` 3 for handle-relative traversal. Return the file type
+  reported by each traversal backend through the precomposition wrapper, and
+  retain the previous limit of ten open descriptors.
+- <csr-id-b98bea8560584c168e5574a052dd7c2798e93750/> detect file replacements when reusing snapshots
+  <!-- agent -->
+  A replacement can have the same modification time as the cached file,
+  and a path lookup can observe a different file than the one the reader
+  opens. Compare stamps that include size, timestamps, and filesystem
+  identity where available. Take the cached stamp from the same handle
+  that supplies the contents, and recheck under exclusive cache access
+  so readers waiting for a refresh don't repeat the load.
+  
+  Change `SharedFileSnapshotMut` to take a path, a final-component
+  symlink policy, and a reader for the opened file. Migrate the worktree
+  index, packed refs, shallow commits, and worktree `.gitmodules` to
+  that API, retaining `.gitmodules`' no-follow policy.
+  
+  Test replacement with identical size and modification time, and verify
+  that replacing a cached file with an ignored symlink clears the cache.
+- <csr-id-3422bfe91f6692e3a1b0fe84786dcacbd3ba766a/> move experimental APIs to parallel `0.x` releases
+  <!-- agent -->
+  Cargo cannot resolve disjoint minor-series pins of a major-positive
+  crate in one dependency graph. Publish experimental APIs in parallel
+  `0.x` series so downstream libraries can select the APIs they need by
+  version and resolve different experimental series alongside the stable
+  crate.
+  
+  Keep the `unstable` switch for workspace builds and let cargo
+  smart-release translate those path dependencies for publication.
+  Re-export `SharedPermissions` and `Retries` from the paired stable
+  `gix-fs` release to preserve their type identity across both series.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 24 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 12 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Remove Windows symlinks according to the link type ([`b676cc2`](https://github.com/GitoxideLabs/gitoxide/commit/b676cc201536692f674fcc1f782d1a7c9e700418))
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Add `permissions_from_mode()` for portable file creation ([`9781d74`](https://github.com/GitoxideLabs/gitoxide/commit/9781d74d87c755b24884b74bbb682afef1ecef6a))
+  - Add best-effort synchronization ([`4643caf`](https://github.com/GitoxideLabs/gitoxide/commit/4643cafed2248edd44d3eabb195aec334d06f57e))
+  - Gate unreleased `gix-fs` synchronization APIs behind `unstable` ([`5ba934c`](https://github.com/GitoxideLabs/gitoxide/commit/5ba934cdfb724de7b7154fabe43e57a15c026416))
+  - Merge pull request #3436 from krlvi/fix-config-flush ([`08d70db`](https://github.com/GitoxideLabs/gitoxide/commit/08d70db7730e3424fed44ea52744a446133bd4d5))
+  - Add file sync methods from `core.fsyncMethod` ([`6c27102`](https://github.com/GitoxideLabs/gitoxide/commit/6c2710296abdf28416cf1517c609f957e4885b69))
+  - Report errors when closing a file ([`b243746`](https://github.com/GitoxideLabs/gitoxide/commit/b24374642726ac9bc481c97d486e0a4dabb3380d))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Upgrade Windows-specific dependencies ([`ecd4606`](https://github.com/GitoxideLabs/gitoxide/commit/ecd4606e82d904c63c466e90fbec627be76cd4ce))
+  - Report `walkdir` 3 file types ([`0488630`](https://github.com/GitoxideLabs/gitoxide/commit/04886302c46550a42c4ff20171e45729a8b3b787))
+  - Merge pull request #3332 from GitoxideLabs/windows-junctions ([`eb52b2c`](https://github.com/GitoxideLabs/gitoxide/commit/eb52b2c9ee9a8ac1ecaa567e5ed3e2991b9d90ac))
+  - Expose Windows junction classification ([`1f718bb`](https://github.com/GitoxideLabs/gitoxide/commit/1f718bb5360b8fd420f5998a7439d2ae080c7021))
+  - Merge pull request #3328 from GitoxideLabs/sharednet-review/5da5bfb1-F-18 ([`a7f25d2`](https://github.com/GitoxideLabs/gitoxide/commit/a7f25d257108f597ea24242b22088a52eb9509d7))
+  - Return the on-disk spelling of the Windows working directory ([`457ef80`](https://github.com/GitoxideLabs/gitoxide/commit/457ef80b475dc1d7eec48d80ec6a51c170a61ac8))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Push the stack root once after a successful read ([`e583965`](https://github.com/GitoxideLabs/gitoxide/commit/e583965dde59ebdd03aaf19ffb1022c57a93291b))
+  - Merge pull request #3249 from OlegStotsky/fix-vanished-loose-refs ([`c195542`](https://github.com/GitoxideLabs/gitoxide/commit/c195542db4029da599fe98abc59a679fa00e0979))
+  - Allow unstamped reads of character devices in `gix-fs ([`0eb475b`](https://github.com/GitoxideLabs/gitoxide/commit/0eb475baba81886aadef3757f812f7047f86463c))
+  - Detect file replacements when reusing snapshots ([`b98bea8`](https://github.com/GitoxideLabs/gitoxide/commit/b98bea8560584c168e5574a052dd7c2798e93750))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Move experimental APIs to parallel `0.x` releases ([`3422bfe`](https://github.com/GitoxideLabs/gitoxide/commit/3422bfe91f6692e3a1b0fe84786dcacbd3ba766a))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 1.0.0 (2026-11-22)
 
 ### Changed (BREAKING)
@@ -100,7 +265,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 23 commits contributed to the release.
+- 24 commits contributed to the release.
 - 31 days passed between releases.
 - 6 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3189](https://github.com/GitoxideLabs/gitoxide/issues/3189)
@@ -114,6 +279,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3189](https://github.com/GitoxideLabs/gitoxide/issues/3189)**
   - Report trailing path separators ([`c29e8c4`](https://github.com/GitoxideLabs/gitoxide/commit/c29e8c4898b74fa7980f76a38c76e23f35edbabc))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Avoid duplicate `Unstable` notes in rustdoc ([`3860260`](https://github.com/GitoxideLabs/gitoxide/commit/386026070fffa1c5aa47782c12c297e50f77a8f4))
   - Merge pull request #3218 from GitoxideLabs/fix-issues ([`3599c4e`](https://github.com/GitoxideLabs/gitoxide/commit/3599c4e9f044f85828d1f0b1f55213538d729e7d))

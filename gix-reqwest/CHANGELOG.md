@@ -1,3 +1,782 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+# v0.1.0 (2027-01-02)
+
+Initial release: http://seanmonstar.com/post/153221119046/introducing-reqwest
+
+## Changed (BREAKING)
+
+- <csr-id-d0e5a138ae6434683d4ddf9e8186bd1ce3da9ef6/> require Rust 1.88 for WASM streaming
+  <!-- agent -->
+  The maintained fork inherited older optional WASM and test dependency
+  ranges from `reqwest`. Byron requested bringing its direct dependencies up
+  to their latest stable releases. Update those ranges and the selected
+  lockfile entries, removing duplicate older compression and logging packages.
+  
+  The resulting direct versions are:
+  
+  - `rustls-pki-types` `1.16.0`
+  - `wasm-streams` `0.7.1`
+  - `flate2` `1.1.11`
+  - `zstd` `0.14.4`
+  - `env_logger` `0.11.11`
+  - `brotli` `9.1.3`
+  
+  WASM `stream` support now requires Rust `1.88`, as declared by
+  `wasm-streams`. Keep the declared crate baseline at Rust `1.85` and document
+  the new optional-feature requirement. Existing dependency selections can
+  already require newer Rust. No caller adaptation is needed for the APIs
+  used by this fork.
+  
+  Expanded Clippy validation with JSON and multipart enabled exposed three
+  existing upstream style idioms. Record them alongside the fork's existing
+  explicit style exceptions, keeping imported implementation code unchanged.
+- <csr-id-3569cf66baad9868066c090450285f26c20246de/> borrow response URLs through `ResponseExt`
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  The response URL accessor now borrows the URL without removing it. Bring
+  forward the native-only test guard and scoped import from `aabf7af` and
+  `3d24179` so this new test also compiles in the WASM configuration.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+
+## Performance
+
+- <csr-id-164948c982a53cd7b0a9934eec5984c830e24430/> copy only missing multi-value default headers
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-3910ea253a302c7804ef5e5b7e3b74cc4c583fb7/> avoid another copy when decoding response text
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-b614e4446b5d09fdeb8a32cfcd3341b8b7e2843b/> reparse only redirected response URLs
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-84f32061854ccf381f6d81f3c18d767f130052f9/> send blocking request bodies in 64 KiB chunks
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+
+## Other
+
+- <csr-id-bd63c9f8458174b3ff21f33164a3a11890806451/> bump ws
+  Bumps the npm_and_yarn group with 1 update in the /gix-reqwest/examples/wasm_github_fetch directory: [ws](https://github.com/websockets/ws).
+  
+  
+  Updates `ws` from 8.23.1 to 8.23.4
+  - [Release notes](https://github.com/websockets/ws/releases)
+  - [Commits](https://github.com/websockets/ws/compare/8.23.1...8.23.4)
+  
+  ---
+  updated-dependencies:
+  - dependency-name: ws
+    dependency-version: 8.23.4
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  ...
+- <csr-id-ae70457d75d0b0c1e2d50d2b542c57018bf65001/> bump uuid
+  Bumps the npm_and_yarn group with 1 update in the /gix-reqwest/examples/wasm_github_fetch directory: [uuid](https://github.com/uuidjs/uuid).
+  
+  
+  Removes `uuid`
+  
+  ---
+  updated-dependencies:
+  - dependency-name: uuid
+    dependency-version:
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  ...
+- <csr-id-fb7e60dfc5553f225b8b20135ab6ebfafa9728fe/> bump the npm_and_yarn group across 1 directory with 28 updates
+  Bumps the npm_and_yarn group with 28 updates in the /gix-reqwest/examples/wasm_github_fetch directory:
+  
+  | Package | From | To |
+  | --- | --- | --- |
+  | [webpack-dev-server](https://github.com/webpack/webpack-dev-server) | `3.9.0` | `5.2.6` |
+  | [body-parser](https://github.com/expressjs/body-parser) | `1.19.0` | `1.20.9` |
+  | [brace-expansion](https://github.com/juliangruber/brace-expansion) | `1.1.11` | `1.1.22` |
+  | [browserify-sign](https://github.com/crypto-browserify/browserify-sign) | `4.0.4` | `4.2.6` |
+  | [cipher-base](https://github.com/crypto-browserify/cipher-base) | `1.0.4` | `1.0.7` |
+  | [compression](https://github.com/expressjs/compression) | `1.7.4` | `1.8.2` |
+  | [cookie](https://github.com/jshttp/cookie) | `0.4.0` | `0.7.2` |
+  | [cross-spawn](https://github.com/moxystudio/node-cross-spawn) | `6.0.5` | `6.0.10` |
+  | [elliptic](https://github.com/indutny/elliptic) | `6.5.4` | `6.6.1` |
+  | [express](https://github.com/expressjs/express) | `4.17.1` | `4.22.3` |
+  | [follow-redirects](https://github.com/follow-redirects/follow-redirects) | `1.9.0` | `1.16.3` |
+  | [minimatch](https://github.com/isaacs/minimatch) | `3.0.4` | `3.1.5` |
+  | [minimist](https://github.com/minimistjs/minimist) | `1.2.0` | `1.2.8` |
+  | [http-proxy-middleware](https://github.com/chimurai/http-proxy-middleware) | `0.19.1` | `2.0.12` |
+  | [json5](https://github.com/json5/json5) | `1.0.1` | `1.0.2` |
+  | [loader-utils](https://github.com/webpack/loader-utils) | `0.2.17` | `1.2.3` |
+  | [lodash](https://github.com/lodash/lodash) | `4.17.21` | `4.18.1` |
+  | [on-headers](https://github.com/jshttp/on-headers) | `1.0.2` | `1.1.0` |
+  | [proxy-addr](https://github.com/jshttp/proxy-addr) | `2.0.5` | `2.0.8` |
+  | [qs](https://github.com/ljharb/qs) | `6.7.0` | `6.16.2` |
+  | [send](https://github.com/pillarjs/send) | `0.17.1` | `0.19.2` |
+  | [serialize-javascript](https://github.com/yahoo/serialize-javascript) | `1.9.1` | `removed` |
+  | [serve-static](https://github.com/expressjs/serve-static) | `1.14.1` | `1.16.3` |
+  | [terser](https://github.com/terser/terser) | `4.3.9` | `5.51.4` |
+  | [uuid](https://github.com/uuidjs/uuid) | `3.3.3` | `8.3.2` |
+  | [webpack-dev-middleware](https://github.com/webpack/webpack-dev-middleware) | `3.7.2` | `7.4.6` |
+  | [websocket-driver](https://github.com/faye/websocket-driver-node) | `0.7.3` | `0.7.5` |
+  | [ws](https://github.com/websockets/ws) | `6.2.1` | `8.23.1` |
+  
+  
+  
+  Updates `webpack-dev-server` from 3.9.0 to 5.2.6
+  - [Release notes](https://github.com/webpack/webpack-dev-server/releases)
+  - [Changelog](https://github.com/webpack/webpack-dev-server/blob/v5.2.6/CHANGELOG.md)
+  - [Commits](https://github.com/webpack/webpack-dev-server/compare/v3.9.0...v5.2.6)
+  
+  Updates `body-parser` from 1.19.0 to 1.20.9
+  - [Release notes](https://github.com/expressjs/body-parser/releases)
+  - [Changelog](https://github.com/expressjs/body-parser/blob/1.20.9/HISTORY.md)
+  - [Commits](https://github.com/expressjs/body-parser/compare/1.19.0...1.20.9)
+  
+  Updates `brace-expansion` from 1.1.11 to 1.1.22
+  - [Release notes](https://github.com/juliangruber/brace-expansion/releases)
+  - [Commits](https://github.com/juliangruber/brace-expansion/compare/1.1.11...v1.1.22)
+  
+  Updates `browserify-sign` from 4.0.4 to 4.2.6
+  - [Changelog](https://github.com/browserify/browserify-sign/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/crypto-browserify/browserify-sign/compare/v4.0.4...v4.2.6)
+  
+  Updates `cipher-base` from 1.0.4 to 1.0.7
+  - [Changelog](https://github.com/browserify/cipher-base/blob/master/CHANGELOG.md)
+  - [Commits](https://github.com/crypto-browserify/cipher-base/compare/v1.0.4...v1.0.7)
+  
+  Updates `compression` from 1.7.4 to 1.8.2
+  - [Release notes](https://github.com/expressjs/compression/releases)
+  - [Changelog](https://github.com/expressjs/compression/blob/master/HISTORY.md)
+  - [Commits](https://github.com/expressjs/compression/compare/1.7.4...v1.8.2)
+  
+  Updates `cookie` from 0.4.0 to 0.7.2
+  - [Release notes](https://github.com/jshttp/cookie/releases)
+  - [Commits](https://github.com/jshttp/cookie/compare/v0.4.0...v0.7.2)
+  
+  Updates `cross-spawn` from 6.0.5 to 6.0.10
+  - [Release notes](https://github.com/moxystudio/node-cross-spawn/releases)
+  - [Changelog](https://github.com/moxystudio/node-cross-spawn/blob/v6.0.10/CHANGELOG.md)
+  - [Commits](https://github.com/moxystudio/node-cross-spawn/compare/v6.0.5...v6.0.10)
+  
+  Updates `elliptic` from 6.5.4 to 6.6.1
+  - [Commits](https://github.com/indutny/elliptic/compare/v6.5.4...v6.6.1)
+  
+  Updates `express` from 4.17.1 to 4.22.3
+  - [Release notes](https://github.com/expressjs/express/releases)
+  - [Changelog](https://github.com/expressjs/express/blob/v4.22.3/History.md)
+  - [Commits](https://github.com/expressjs/express/compare/4.17.1...v4.22.3)
+  
+  Updates `follow-redirects` from 1.9.0 to 1.16.3
+  - [Release notes](https://github.com/follow-redirects/follow-redirects/releases)
+  - [Commits](https://github.com/follow-redirects/follow-redirects/compare/v1.9.0...v1.16.3)
+  
+  Updates `minimatch` from 3.0.4 to 3.1.5
+  - [Release notes](https://github.com/isaacs/minimatch/releases)
+  - [Changelog](https://github.com/isaacs/minimatch/blob/main/changelog.md)
+  - [Commits](https://github.com/isaacs/minimatch/compare/v3.0.4...v3.1.5)
+  
+  Updates `minimist` from 1.2.0 to 1.2.8
+  - [Changelog](https://github.com/minimistjs/minimist/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/minimistjs/minimist/compare/v1.2.0...v1.2.8)
+  
+  Updates `http-proxy-middleware` from 0.19.1 to 2.0.12
+  - [Release notes](https://github.com/chimurai/http-proxy-middleware/releases)
+  - [Changelog](https://github.com/chimurai/http-proxy-middleware/blob/v2.0.12/CHANGELOG.md)
+  - [Commits](https://github.com/chimurai/http-proxy-middleware/compare/v0.19.1...v2.0.12)
+  
+  Updates `json5` from 1.0.1 to 1.0.2
+  - [Release notes](https://github.com/json5/json5/releases)
+  - [Changelog](https://github.com/json5/json5/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/json5/json5/compare/v1.0.1...v1.0.2)
+  
+  Updates `loader-utils` from 0.2.17 to 1.2.3
+  - [Release notes](https://github.com/webpack/loader-utils/releases)
+  - [Changelog](https://github.com/webpack/loader-utils/blob/master/CHANGELOG.md)
+  - [Commits](https://github.com/webpack/loader-utils/compare/v0.2.17...v1.2.3)
+  
+  Updates `lodash` from 4.17.21 to 4.18.1
+  - [Release notes](https://github.com/lodash/lodash/releases)
+  - [Commits](https://github.com/lodash/lodash/compare/4.17.21...4.18.1)
+  
+  Updates `on-headers` from 1.0.2 to 1.1.0
+  - [Release notes](https://github.com/jshttp/on-headers/releases)
+  - [Changelog](https://github.com/jshttp/on-headers/blob/master/HISTORY.md)
+  - [Commits](https://github.com/jshttp/on-headers/compare/v1.0.2...v1.1.0)
+  
+  Updates `proxy-addr` from 2.0.5 to 2.0.8
+  - [Release notes](https://github.com/jshttp/proxy-addr/releases)
+  - [Changelog](https://github.com/jshttp/proxy-addr/blob/master/HISTORY.md)
+  - [Commits](https://github.com/jshttp/proxy-addr/compare/v2.0.5...v2.0.8)
+  
+  Updates `qs` from 6.7.0 to 6.16.2
+  - [Changelog](https://github.com/ljharb/qs/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/ljharb/qs/compare/v6.7.0...v6.16.2)
+  
+  Updates `send` from 0.17.1 to 0.19.2
+  - [Release notes](https://github.com/pillarjs/send/releases)
+  - [Changelog](https://github.com/pillarjs/send/blob/master/HISTORY.md)
+  - [Commits](https://github.com/pillarjs/send/compare/0.17.1...0.19.2)
+  
+  Removes `serialize-javascript`
+  
+  Updates `serve-static` from 1.14.1 to 1.16.3
+  - [Release notes](https://github.com/expressjs/serve-static/releases)
+  - [Changelog](https://github.com/expressjs/serve-static/blob/master/HISTORY.md)
+  - [Commits](https://github.com/expressjs/serve-static/compare/v1.14.1...v1.16.3)
+  
+  Updates `terser` from 4.3.9 to 5.51.4
+  - [Changelog](https://github.com/terser/terser/blob/master/CHANGELOG.md)
+  - [Commits](https://github.com/terser/terser/compare/v4.3.9...v5.51.4)
+  
+  Updates `uuid` from 3.3.3 to 8.3.2
+  - [Release notes](https://github.com/uuidjs/uuid/releases)
+  - [Changelog](https://github.com/uuidjs/uuid/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/uuidjs/uuid/compare/v3.3.3...v8.3.2)
+  
+  Updates `webpack-dev-middleware` from 3.7.2 to 7.4.6
+  - [Release notes](https://github.com/webpack/webpack-dev-middleware/releases)
+  - [Changelog](https://github.com/webpack/webpack-dev-middleware/blob/v7.4.6/CHANGELOG.md)
+  - [Commits](https://github.com/webpack/webpack-dev-middleware/compare/v3.7.2...v7.4.6)
+  
+  Updates `websocket-driver` from 0.7.3 to 0.7.5
+  - [Changelog](https://github.com/faye/websocket-driver-node/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/faye/websocket-driver-node/compare/0.7.3...0.7.5)
+  
+  Updates `ws` from 6.2.1 to 8.23.1
+  - [Release notes](https://github.com/websockets/ws/releases)
+  - [Commits](https://github.com/websockets/ws/compare/6.2.1...8.23.1)
+  
+  ---
+  updated-dependencies:
+  - dependency-name: webpack-dev-server
+    dependency-version: 5.2.6
+    dependency-type: direct:development
+    dependency-group: npm_and_yarn
+  - dependency-name: body-parser
+    dependency-version: 1.20.9
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: brace-expansion
+    dependency-version: 1.1.22
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: browserify-sign
+    dependency-version: 4.2.6
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: cipher-base
+    dependency-version: 1.0.7
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: compression
+    dependency-version: 1.8.2
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: cookie
+    dependency-version: 0.7.2
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: cross-spawn
+    dependency-version: 6.0.10
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: elliptic
+    dependency-version: 6.6.1
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: express
+    dependency-version: 4.22.3
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: follow-redirects
+    dependency-version: 1.16.3
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: minimatch
+    dependency-version: 3.1.5
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: minimist
+    dependency-version: 1.2.8
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: http-proxy-middleware
+    dependency-version: 2.0.12
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: json5
+    dependency-version: 1.0.2
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: loader-utils
+    dependency-version: 1.2.3
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: lodash
+    dependency-version: 4.18.1
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: on-headers
+    dependency-version: 1.1.0
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: proxy-addr
+    dependency-version: 2.0.8
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: qs
+    dependency-version: 6.16.2
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: send
+    dependency-version: 0.19.2
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: serialize-javascript
+    dependency-version:
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: serve-static
+    dependency-version: 1.16.3
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: terser
+    dependency-version: 5.51.4
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: uuid
+    dependency-version: 8.3.2
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: webpack-dev-middleware
+    dependency-version: 7.4.6
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: websocket-driver
+    dependency-version: 0.7.5
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  - dependency-name: ws
+    dependency-version: 8.23.1
+    dependency-type: indirect
+    dependency-group: npm_and_yarn
+  ...
+- <csr-id-c0fb228255da9e341c704c99c075c5ab8b2af0c1/> bump pbkdf2 in /gix-reqwest/examples/wasm_github_fetch
+  Bumps [pbkdf2](https://github.com/browserify/pbkdf2) from 3.0.17 to 3.1.7.
+  - [Changelog](https://github.com/browserify/pbkdf2/blob/master/CHANGELOG.md)
+  - [Commits](https://github.com/browserify/pbkdf2/compare/v3.0.17...v3.1.7)
+  
+  ---
+  updated-dependencies:
+  - dependency-name: pbkdf2
+    dependency-version: 3.1.7
+    dependency-type: indirect
+  ...
+
+## Bug Fixes
+
+- <csr-id-f932c42627097f0336d4d19e6e9b26dc2d7bf613/> verify releases with supported features
+  The first `gix-reqwest` release rehearsal failed at tarball
+  verification. `just release` mirrors the docs.rs feature selection,
+  so `all-features` selected `http3` even though the compiler flag it
+  requires was only passed to rustdoc.
+  
+  List the supported API features explicitly for docs.rs and package
+  verification. The dedicated HTTP/3 CI job exercises the gated
+  configuration. A local registry rehearsal verified and uploaded `gix-reqwest 0.1.0`.
+- <csr-id-06b275dcd67c5891ce57737c62ba1c438243480d/> gate `UnixSocketProvider` docs re-export on `unix`
+  `gix-reqwest/src/lib.rs` re-exported `connect::uds::UnixSocketProvider`
+  under `#[cfg(docsrs)]`, but `connect::uds` is gated on `#[cfg(unix)]`.
+  Building `gix-reqwest` docs with `--cfg docsrs` on non-Unix hosts such
+  as Windows therefore fails with an unresolved `connect::uds` import.
+  
+  Gate the re-export on `#[cfg(all(docsrs, unix))]` so `--cfg docsrs`
+  builds succeed on Windows while keeping `docs.rs` Linux output
+  unchanged.
+- <csr-id-7e539ecf608bebb39c07e249e6a8e83e3c074fbf/> require `rustls` 0.23.49 for P-384 classical fallback
+  `rustls-ffi` 0.15.8 was released with its `rustls` pin raised from
+  `=0.23.46` to `=0.23.49`, unblocking the workspace upgrade that #3312
+  had to defer. As noted in #3313, Mozilla reported an undisclosed
+  advance in classical cryptanalysis and now treats `X25519` and `P-256`
+  as weaker than `P-384`.
+  
+  `rustls` 0.23.48 unconditionally prefers `X25519MLKEM768` in its AWS-LC
+  provider and orders P-384 (`secp384r1`) ahead of `X25519` and `P-256`;
+  0.23.49 also changes the AWS-LC provider's default TLS 1.3 `ClientHello`
+  key shares from `(X25519MLKEM768, X25519)` to
+  `(X25519MLKEM768, SECP384R1)`, so servers without hybrid support can
+  negotiate P-384 in one round trip instead of selecting `X25519`.
+  
+  Update `Cargo.lock` to `rustls` 0.23.49 and `rustls-ffi` 0.15.8, raise
+  `gix-reqwest`'s minimum `rustls` version to `0.23.49`, clear the new
+  `rustls` deprecation warnings in `gix-reqwest` tests
+  (`ServerConfig::builder()` and `ring::default_provider()`), and
+  strengthen the key-exchange tests to inspect the client's
+  `named_groups` order and verify 1-RTT `SECP384R1` fallback without a
+  `HelloRetryRequest`.
+- <csr-id-1c0aa9fd81432f8b29850d1c68ac123ddb936a93/> prefer post-quantum key exchange with `rustls`
+  `rustls` prefers the hybrid post-quantum `X25519MLKEM768` key exchange
+  through its default `prefer-post-quantum` feature. `gix-reqwest`, like
+  upstream `reqwest`, uses `rustls` with `default-features = false`,
+  which disables that preference, so the AWS-LC provider lists the hybrid
+  group after `X25519` and servers can choose classical `X25519` even if
+  they support the hybrid group. This affected `gix`'s
+  `blocking-http-transport-reqwest-rust-tls*` features, and so the
+  `max-pure` release binaries of `gitoxide`. If `X25519` were broken,
+  traffic from connections that used only `X25519`, whether live or
+  recorded, could be decrypted.
+  
+  The Rust Foundation's 2026-12-04 post "Rust, Post-Quantum Cryptography,
+  and You" found that many dependents of `rustls` lost the preference this
+  way. `rustls` 0.23.48 makes it unconditional for that reason, and the
+  post recommends upgrading to it. That isn't done here, because
+  `rustls-ffi` 0.15.7, used by `curl`'s `rustls` backend, pins `rustls`
+  0.23.46. Instead, enable `prefer-post-quantum` only where the AWS-LC
+  provider is enabled, since the feature also enables that provider, and
+  require `rustls` 0.23.22, the first release with the feature. From
+  0.23.48 the feature has no further effect.
+  
+  `rustls` 0.23.48 also lists P-384 (`secp384r1`) ahead of `X25519`, but
+  its first ClientHello to a new server sends key shares only for the
+  hybrid group and `X25519`, so a server without hybrid support can still
+  choose `X25519`. That choice is left to `rustls`.
+  
+  The new test checks the group a loopback `rustls` server negotiates, and
+  fails with `X25519` without the feature.
+- <csr-id-ae56626df6933406437a02e844cfde0358025a96/> connect HTTP through SOCKS without a TLS feature
+  <!-- agent -->
+  Gitoxide's transport gated SOCKS tests and documentation on TLS because
+  upstream `reqwest` rejected these proxies in a plain HTTP build. Owning
+  `gix-reqwest` lets us remove that workaround by correcting the raw TCP dial
+  in the HTTP backend rather than requiring unrelated TLS functionality.
+  
+  Enabling the existing no-TLS transport regressions first reproduced three
+  failures: `HttpConnector` rejected the SOCKS proxy URI because its scheme
+  was not HTTP. Normalize only the proxy TCP dial URI's scheme, retaining
+  its authority and port. The original proxy still selects SOCKS4/5, DNS
+  mode, and credentials for the handshake.
+  
+  Keep the plain connector's scheme enforcement and explicitly reject HTTPS
+  destinations before SOCKS dialing when TLS is disabled. A loopback
+  regression verifies neither direct nor SOCKS HTTPS opens a TCP connection.
+  Remove the stale transport documentation and TLS-only test gates; existing
+  isolated QA cases now execute the additional no-TLS regressions.
+- <csr-id-dbb66369b653fe246c8bfa78d496646f9af73f4e/> scope custom headers to the selected forward proxy
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-9db4827b34220e58602fd48d2124c5b609b0cf60/> report TLS metadata through `CONNECT`
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-29bcd34a459a5cb432c1b081c361e73d8bc6e21b/> report TLS metadata for SOCKS connections
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-d33bf48462b98456c992cefeb2d3d81e290ad327/> preserve blocking request extensions when cloning
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-9156774495696a70935f187452db25297358c5df/> preserve timeout classification in `io::Error`
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-807e6b196a3d48fc49dca3a313a3137c6da0cfca/> preserve all WASM default header values
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-3fe798efafc7e28f041c53ce5f4b92313b7c0298/> redact WASM bearer tokens in debug output
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-6729ef0d4df4991612d9b4937902cde327a6d199/> reject HTTP/3 requests that require a proxy
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-1a1c63ac39e6cd3717dbab4b9db8ff21d7a65cdd/> preserve multi-value default headers and request overrides
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Omit the temporary unused header imports, whose cleanup was originally in
+  source commit `e41ec35`, so the test build stays warning-free.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-d36743d5ee09244a1311e71c7c70bfea6482c02c/> load system certificate authorities when needed
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-d5b3a7b2daa06323d1b3dc0ebc59daa7c1f98050/> clear stale `Referer` headers when downgrading HTTPS
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Adapt the new redirect-policy test to the proxy-aware constructor here,
+  bringing forward that part of source commit `e41ec35` so this commit builds.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-182121732466798c07e2bd2cf891e4540e1f48ef/> preserve request extensions in HTTP dispatch
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-0680f57550f8c09cedf34fdb811233157e34d406/> interleave IPv4 and IPv6 in the Google DNS fallback
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-984c3a921995448cab1c1ee2872fbed2e15fc6c0/> retain early responses during blocking body uploads
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-a36488b164c621b2d4032fecdd845c21e345aff3/> replace existing `Authorization` when using authentication helpers
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-2c9d39a10df4aff368d2db43b3f102763ef38b6f/> strip IPv6 brackets when constructing TLS server names
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-f47f040f47216f64fc292b4944926f1396b77fac/> parse IPv6 hosts for local SOCKS resolution
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-b5ac5106dbffa5f4413c05b3f153457261bdb1f9/> restore selected forward proxy authentication after redirects
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+
+## New Features
+
+- <csr-id-6ed1ddc381c30149fefa26ac11cbe8d9d6841da3/> expose stored URLs on `http::Response`
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-e339066c3b8c8eec8db294aaafd2a663925aa9b6/> preserve response URLs across `http::Response` conversions
+  Port the source worktree commit into `gix-reqwest`, retaining its author.
+  Retarget Rust crate paths and preserve upstream formatting.
+  
+  Port validation: library, proxy, redirect, blocking, and client tests pass
+  with the stable optional features enabled; external TLS-info tests are
+  excluded.
+- <csr-id-4b5d3f45a428b172040ea9458167089ba13531e7/> establish the maintained HTTP client fork
+  Acknowledged,
+  
+  <!-- agent -->
+  Gitoxide needs to carry HTTP fixes until upstream `reqwest` includes them.
+  Give the copied client its own package and Rust crate identity so consumers
+  cannot accidentally supply upstream clients or builders to fork APIs.
+  Keep the upstream author, add Sebastian Thiel, and preserve the original
+  licenses and copyright notices. Document the fork's purpose and the route
+  back to an upstream release.
+  
+  Register `gix-reqwest` as a workspace crate at version `0.1.0`. Retarget
+  examples, tests, and documentation to `gix_reqwest`, preserving feature
+  names and `reqwest_unstable`. Keep upstream's formatting and explicitly
+  allow its existing Clippy style idioms rather than rewriting imported
+  implementation code. The workspace QA configurations exercise the local
+  HTTP tests, both TLS backends, optional features, and WASM; upstream's live
+  Internet tests remain available separately.
+
+## Documentation
+
+- <csr-id-f7a42a9dcccb9a168cf47e8cf2f30e45c1c8ba1e/> update `rustls-no-provider` and `default-tls` docs
+  The `rustls-no-provider` module docs in `gix-reqwest/src/tls.rs` still
+  recommended `rustls::crypto::ring::default_provider()`, which lacks
+  post-quantum key exchange support and has been deprecated in `rustls`
+  since 0.23.48. Meanwhile, the `default-tls` warning claimed that feature
+  "takes precedence" when enabled by another crate, even though
+  `TlsBackend::default()` selects `native-tls` over `rustls` unless
+  `http3` is enabled.
+  
+  Clarify that `rustls-no-provider` omits the built-in fallback provider
+  when default features are disabled, switch the example to customizing
+  `rustls::crypto::aws_lc_rs::default_provider()` with the required
+  `rustls` 0.23 `aws-lc-rs` dependency feature noted, document
+  `ring::default_provider()`'s deprecation and lack of post-quantum key
+  exchange support, and clarify that Cargo's additive features keep
+  `default-tls` enabled rather than giving it backend precedence.
+
+## Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 88 commits contributed to the release over the course of 24 calendar days.
+- 37 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+## Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Verify releases with supported features ([`f932c42`](https://github.com/GitoxideLabs/gitoxide/commit/f932c42627097f0336d4d19e6e9b26dc2d7bf613))
+  - Merge pull request #3483 from GitoxideLabs/watch-status-interactive ([`ea28c1c`](https://github.com/GitoxideLabs/gitoxide/commit/ea28c1c120593ce6cd0ebab64d0032355814eef4))
+  - Harden `gix-reqwest` connector concurrency tests ([`e5f83d2`](https://github.com/GitoxideLabs/gitoxide/commit/e5f83d23db3f237f31b55093cfee306320513592))
+  - Merge pull request #3462 from GitoxideLabs/dependabot/npm_and_yarn/gix-reqwest/examples/wasm_github_fetch/npm_and_yarn-ad120d347b ([`34bc794`](https://github.com/GitoxideLabs/gitoxide/commit/34bc7945a033caddb4dd42849b96be0700456e68))
+  - Bump ws ([`bd63c9f`](https://github.com/GitoxideLabs/gitoxide/commit/bd63c9f8458174b3ff21f33164a3a11890806451))
+  - Merge pull request #3429 from EliahKagan/claude/test-unix-socket-tls ([`c2ade12`](https://github.com/GitoxideLabs/gitoxide/commit/c2ade1276af7558d9e3b06cac29f77518472f1e2))
+  - Run the `gix-reqwest` test of TLS over Unix sockets ([`007d8eb`](https://github.com/GitoxideLabs/gitoxide/commit/007d8eb339bb943c66093c234f4aae99709a79aa))
+  - Move an ignored `gix-reqwest` Unix socket test to `tls.rs` ([`9ed1668`](https://github.com/GitoxideLabs/gitoxide/commit/9ed16685264e4dfbb3197dddfe86cb5aa3a6da24))
+  - Split the TLS exchange out of `get_response` in a `gix-reqwest` test ([`613d201`](https://github.com/GitoxideLabs/gitoxide/commit/613d201fe409fbe4d66ca7536821964cd0158931))
+  - Merge pull request #3427 from EliahKagan/claude/test-https-only-redirect ([`d3a7929`](https://github.com/GitoxideLabs/gitoxide/commit/d3a7929b74fd882b169bd5572b6beab701eaa4ca))
+  - Run the `gix-reqwest` test of HTTPS-only redirects ([`8f84a7c`](https://github.com/GitoxideLabs/gitoxide/commit/8f84a7ce2bec114d015ef2ae0004f0f69dca729c))
+  - Move an ignored `gix-reqwest` redirect test to `tls.rs` ([`ada6e90`](https://github.com/GitoxideLabs/gitoxide/commit/ada6e909bce4bcc45b2fd42280e779555573b5e1))
+  - Allow slow loopback TLS tests in `gix-reqwest` more time ([`7db6c25`](https://github.com/GitoxideLabs/gitoxide/commit/7db6c256deff43aa8f37f7c458b056eac91d88a6))
+  - Merge pull request #3426 from EliahKagan/claude/wasm-example-static-page ([`ccdd453`](https://github.com/GitoxideLabs/gitoxide/commit/ccdd4538799818a2e0e5209b84a03a6f56f4af6c))
+  - Use a static `index.html` in the `wasm_github_fetch` example ([`24dc3be`](https://github.com/GitoxideLabs/gitoxide/commit/24dc3be48005ac306704502fe1890a6398eb7b63))
+  - Merge pull request #3425 from EliahKagan/claude/fix-redirect-307-reset ([`4632665`](https://github.com/GitoxideLabs/gitoxide/commit/46326655479a609082e0e7105759834054f9992b))
+  - Read the whole request in a `gix-reqwest` redirect test ([`c1c3277`](https://github.com/GitoxideLabs/gitoxide/commit/c1c32777ec38193b2421caca8a7dd6a47db89837))
+  - Merge pull request #3421 from EliahKagan/claude/wasm-example-browser-test ([`17a4954`](https://github.com/GitoxideLabs/gitoxide/commit/17a495409d5977ecad0986ecb035924e10817765))
+  - Test the `wasm_github_fetch` example in a browser on CI ([`c03a35f`](https://github.com/GitoxideLabs/gitoxide/commit/c03a35f6e344b16d5779b8f67ec94c52e79b01ed))
+  - Merge pull request #3414 from EliahKagan/claude/domutils-dependabot-alerts-950475 ([`0680493`](https://github.com/GitoxideLabs/gitoxide/commit/068049301713fd5de01fa610c1076985d9fb8181))
+  - Override `renderkid`'s dependencies in the `wasm_github_fetch` example ([`694bec7`](https://github.com/GitoxideLabs/gitoxide/commit/694bec792283868a7f43ca4c81d273df41f4ca89))
+  - Merge pull request #3380 from GitoxideLabs/gix-reqwest-test-robustness ([`73b7297`](https://github.com/GitoxideLabs/gitoxide/commit/73b7297c47913aebf8920fcbc09521977ff816e2))
+  - Keep `gix-reqwest` connection timeout tests on loopback ([`cbecb4d`](https://github.com/GitoxideLabs/gitoxide/commit/cbecb4da0dbae110d0cb0c4966498d6efbe2e817))
+  - Merge pull request #3378 from EliahKagan/copilot/run-ci/ci-document-features-docs ([`1eaf16a`](https://github.com/GitoxideLabs/gitoxide/commit/1eaf16a318cb300cbbea6d510b08510ed938d721))
+  - Gate `UnixSocketProvider` docs re-export on `unix` ([`06b275d`](https://github.com/GitoxideLabs/gitoxide/commit/06b275dcd67c5891ce57737c62ba1c438243480d))
+  - Merge pull request #3373 from EliahKagan/copilot/run-ci/pqc-tls-docs ([`77da467`](https://github.com/GitoxideLabs/gitoxide/commit/77da46785ab4d727cadd5c4839bf77d88b5c767b))
+  - Update `rustls-no-provider` and `default-tls` docs ([`f7a42a9`](https://github.com/GitoxideLabs/gitoxide/commit/f7a42a9dcccb9a168cf47e8cf2f30e45c1c8ba1e))
+  - Merge pull request #3371 from EliahKagan/copilot/run-ci/upgrade-rustls-p384-fallback ([`6f20ccc`](https://github.com/GitoxideLabs/gitoxide/commit/6f20ccce88998ce7464fd47ced0f05a73826533f))
+  - Require `rustls` 0.23.49 for P-384 classical fallback ([`7e539ec`](https://github.com/GitoxideLabs/gitoxide/commit/7e539ecf608bebb39c07e249e6a8e83e3c074fbf))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Upgrade `dua-core`, `rusqlite`, and the HTTP/3 dependencies ([`20a1424`](https://github.com/GitoxideLabs/gitoxide/commit/20a1424ef6a6b609fe02ebe2dad6e509f225bd51))
+  - Merge pull request #3326 from EliahKagan/claude/wasm-example-css-what-override ([`47a204f`](https://github.com/GitoxideLabs/gitoxide/commit/47a204f3759123cbda483b69f734b76f0fecb8ad))
+  - Override `css-what` to 8.1.0 in the `wasm_github_fetch` example ([`7b1bdd1`](https://github.com/GitoxideLabs/gitoxide/commit/7b1bdd11368906ec3b83ae343dc980e126c38dc8))
+  - Merge pull request #3316 from EliahKagan/claude/run-ci/gix-reqwest-prefer-pq-kx-next ([`8710595`](https://github.com/GitoxideLabs/gitoxide/commit/87105951727c6ede2aa38d45ca2e501f0528925b))
+  - Keep the `gix-reqwest` test dependency on `gix-error` local ([`1c64fb3`](https://github.com/GitoxideLabs/gitoxide/commit/1c64fb38df067211a59bf12fc2440cf5652d3c0e))
+  - Use `TestResult` in the `gix-reqwest` key-exchange test ([`4c6e6ad`](https://github.com/GitoxideLabs/gitoxide/commit/4c6e6ad66cd826c49363972f0f2d69d6b5beb6e2))
+  - Merge pull request #3312 from EliahKagan/claude/run-ci/gix-reqwest-prefer-pq-kx ([`abc3d4c`](https://github.com/GitoxideLabs/gitoxide/commit/abc3d4ca1f78df246bd00b6a54faa5eaae80e15e))
+  - Prefer post-quantum key exchange with `rustls` ([`1c0aa9f`](https://github.com/GitoxideLabs/gitoxide/commit/1c0aa9fd81432f8b29850d1c68ac123ddb936a93))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Test `gix-reqwest` certificate validation over loopback ([`1ed6092`](https://github.com/GitoxideLabs/gitoxide/commit/1ed6092d10d67ad63f4c47149d8dd81bb4b2043a))
+  - Merge pull request #3307 from EliahKagan/claude/fix-wasm-example-webpack-cli ([`e381b6f`](https://github.com/GitoxideLabs/gitoxide/commit/e381b6fb1f8a760a23504ca858f2de08570229e8))
+  - Update the `wasm_github_fetch` example's `wasm-pack` webpack plugin ([`212ba7f`](https://github.com/GitoxideLabs/gitoxide/commit/212ba7f6dd023aa41e4c388fc8436febdb552ef7))
+  - Update `fsevents` to 1.2.13 in the `wasm_github_fetch` example ([`8a22aaa`](https://github.com/GitoxideLabs/gitoxide/commit/8a22aaad402e15bfab9923416994e8aa5922363b))
+  - Make the `wasm_github_fetch` example installable with webpack 5 ([`63508a0`](https://github.com/GitoxideLabs/gitoxide/commit/63508a04b66fd7759d7e1b84ae9e69537a39e641))
+  - Merge pull request #3306 from GitoxideLabs/dependabot/npm_and_yarn/gix-reqwest/examples/wasm_github_fetch/npm_and_yarn-29ea09b511 ([`4236362`](https://github.com/GitoxideLabs/gitoxide/commit/4236362454a4d97cc0e668d3515ec7423605c53a))
+  - Bump uuid ([`ae70457`](https://github.com/GitoxideLabs/gitoxide/commit/ae70457d75d0b0c1e2d50d2b542c57018bf65001))
+  - Merge pull request #3303 from GitoxideLabs/dependabot/npm_and_yarn/gix-reqwest/examples/wasm_github_fetch/npm_and_yarn-b5ac13c78c ([`0876ed5`](https://github.com/GitoxideLabs/gitoxide/commit/0876ed59956f4c2845f03cadc29d920eafa78dab))
+  - Bump the npm_and_yarn group across 1 directory with 28 updates ([`fb7e60d`](https://github.com/GitoxideLabs/gitoxide/commit/fb7e60dfc5553f225b8b20135ab6ebfafa9728fe))
+  - Merge pull request #3300 from GitoxideLabs/dependabot/npm_and_yarn/gix-reqwest/examples/wasm_github_fetch/pbkdf2-3.1.7 ([`0360705`](https://github.com/GitoxideLabs/gitoxide/commit/03607058c1af004495e2861ee5b9cd6291189de4))
+  - Bump pbkdf2 in /gix-reqwest/examples/wasm_github_fetch ([`c0fb228`](https://github.com/GitoxideLabs/gitoxide/commit/c0fb228255da9e341c704c99c075c5ab8b2af0c1))
+  - Merge pull request #3017 from GitoxideLabs/http-proxy-reqwest ([`26224bf`](https://github.com/GitoxideLabs/gitoxide/commit/26224bfc095345a1686cab66a679e12e642ae20f))
+  - Connect HTTP through SOCKS without a TLS feature ([`ae56626`](https://github.com/GitoxideLabs/gitoxide/commit/ae56626df6933406437a02e844cfde0358025a96))
+  - Restore upstream `gix-reqwest` CI coverage ([`8868567`](https://github.com/GitoxideLabs/gitoxide/commit/8868567b25be429e27abacdbc82edce0de2b1d13))
+  - Prepare `gix-reqwest` proxy headers below redirect snapshots ([`d190327`](https://github.com/GitoxideLabs/gitoxide/commit/d190327a577c20f75225b88f03022d8545e59b96))
+  - Require Rust 1.88 for WASM streaming ([`d0e5a13`](https://github.com/GitoxideLabs/gitoxide/commit/d0e5a138ae6434683d4ddf9e8186bd1ce3da9ef6))
+  - Document upstream integration for `gix-reqwest` ([`d338628`](https://github.com/GitoxideLabs/gitoxide/commit/d3386284d91cac2cdb684eff6f0ffcf39b2c8cf1))
+  - Scope custom headers to the selected forward proxy ([`dbb6636`](https://github.com/GitoxideLabs/gitoxide/commit/dbb66369b653fe246c8bfa78d496646f9af73f4e))
+  - Report TLS metadata through `CONNECT` ([`9db4827`](https://github.com/GitoxideLabs/gitoxide/commit/9db4827b34220e58602fd48d2124c5b609b0cf60))
+  - Compile the plain SOCKS fallback only with a TLS backend ([`95d7e88`](https://github.com/GitoxideLabs/gitoxide/commit/95d7e8834a2452908c95eae1c9073344187c49e0))
+  - Test request extensions and proxy redirect boundaries ([`2a04284`](https://github.com/GitoxideLabs/gitoxide/commit/2a04284472072ad6185c415ff84e6087ffa43a1a))
+  - Report TLS metadata for SOCKS connections ([`29bcd34`](https://github.com/GitoxideLabs/gitoxide/commit/29bcd34a459a5cb432c1b081c361e73d8bc6e21b))
+  - Preserve blocking request extensions when cloning ([`d33bf48`](https://github.com/GitoxideLabs/gitoxide/commit/d33bf48462b98456c992cefeb2d3d81e290ad327))
+  - Preserve timeout classification in `io::Error` ([`9156774`](https://github.com/GitoxideLabs/gitoxide/commit/9156774495696a70935f187452db25297358c5df))
+  - Preserve all WASM default header values ([`807e6b1`](https://github.com/GitoxideLabs/gitoxide/commit/807e6b196a3d48fc49dca3a313a3137c6da0cfca))
+  - Copy only missing multi-value default headers ([`164948c`](https://github.com/GitoxideLabs/gitoxide/commit/164948c982a53cd7b0a9934eec5984c830e24430))
+  - Test lazy platform certificate verification ([`ee3b62d`](https://github.com/GitoxideLabs/gitoxide/commit/ee3b62d046477db7ac15ae88418595e855a51fec))
+  - Test proxy authorization removal on redirects ([`b05cf12`](https://github.com/GitoxideLabs/gitoxide/commit/b05cf121dc052b24e7ffdc3bc34b3bb842aae7f3))
+  - Redact WASM bearer tokens in debug output ([`3fe798e`](https://github.com/GitoxideLabs/gitoxide/commit/3fe798efafc7e28f041c53ce5f4b92313b7c0298))
+  - Reject HTTP/3 requests that require a proxy ([`6729ef0`](https://github.com/GitoxideLabs/gitoxide/commit/6729ef0d4df4991612d9b4937902cde327a6d199))
+  - Avoid another copy when decoding response text ([`3910ea2`](https://github.com/GitoxideLabs/gitoxide/commit/3910ea253a302c7804ef5e5b7e3b74cc4c583fb7))
+  - Reparse only redirected response URLs ([`b614e44`](https://github.com/GitoxideLabs/gitoxide/commit/b614e4446b5d09fdeb8a32cfcd3341b8b7e2843b))
+  - Send blocking request bodies in 64 KiB chunks ([`84f3206`](https://github.com/GitoxideLabs/gitoxide/commit/84f32061854ccf381f6d81f3c18d767f130052f9))
+  - Borrow response URLs through `ResponseExt` ([`3569cf6`](https://github.com/GitoxideLabs/gitoxide/commit/3569cf66baad9868066c090450285f26c20246de))
+  - Expose stored URLs on `http::Response` ([`6ed1ddc`](https://github.com/GitoxideLabs/gitoxide/commit/6ed1ddc381c30149fefa26ac11cbe8d9d6841da3))
+  - Preserve response URLs across `http::Response` conversions ([`e339066`](https://github.com/GitoxideLabs/gitoxide/commit/e339066c3b8c8eec8db294aaafd2a663925aa9b6))
+  - Preserve multi-value default headers and request overrides ([`1a1c63a`](https://github.com/GitoxideLabs/gitoxide/commit/1a1c63ac39e6cd3717dbab4b9db8ff21d7a65cdd))
+  - Load system certificate authorities when needed ([`d36743d`](https://github.com/GitoxideLabs/gitoxide/commit/d36743d5ee09244a1311e71c7c70bfea6482c02c))
+  - Clear stale `Referer` headers when downgrading HTTPS ([`d5b3a7b`](https://github.com/GitoxideLabs/gitoxide/commit/d5b3a7b2daa06323d1b3dc0ebc59daa7c1f98050))
+  - Preserve request extensions in HTTP dispatch ([`1821217`](https://github.com/GitoxideLabs/gitoxide/commit/182121732466798c07e2bd2cf891e4540e1f48ef))
+  - Interleave IPv4 and IPv6 in the Google DNS fallback ([`0680f57`](https://github.com/GitoxideLabs/gitoxide/commit/0680f57550f8c09cedf34fdb811233157e34d406))
+  - Test early blocking responses with sized and chunked bodies ([`071d7eb`](https://github.com/GitoxideLabs/gitoxide/commit/071d7eb2df165516328f3953c23327fef656be89))
+  - Retain early responses during blocking body uploads ([`984c3a9`](https://github.com/GitoxideLabs/gitoxide/commit/984c3a921995448cab1c1ee2872fbed2e15fc6c0))
+  - Replace existing `Authorization` when using authentication helpers ([`a36488b`](https://github.com/GitoxideLabs/gitoxide/commit/a36488b164c621b2d4032fecdd845c21e345aff3))
+  - Strip IPv6 brackets when constructing TLS server names ([`2c9d39a`](https://github.com/GitoxideLabs/gitoxide/commit/2c9d39a10df4aff368d2db43b3f102763ef38b6f))
+  - Parse IPv6 hosts for local SOCKS resolution ([`f47f040`](https://github.com/GitoxideLabs/gitoxide/commit/f47f040f47216f64fc292b4944926f1396b77fac))
+  - Restore selected forward proxy authentication after redirects ([`b5ac510`](https://github.com/GitoxideLabs/gitoxide/commit/b5ac5106dbffa5f4413c05b3f153457261bdb1f9))
+  - Establish the maintained HTTP client fork ([`4b5d3f4`](https://github.com/GitoxideLabs/gitoxide/commit/4b5d3f45a428b172040ea9458167089ba13531e7))
+  - Import the upstream `reqwest` snapshot for `gix-reqwest` ([`a84f3c8`](https://github.com/GitoxideLabs/gitoxide/commit/a84f3c8f380592572f927ddc91e1e13977545aff))
+
+</details>
+
 ## v0.13.5
 
 - Add `Error::is_dns()` to identify errors caused by DNS resolution failures.
@@ -36,7 +815,7 @@
 
 - Fixes compiling with rustls on Android targets.
 
-# v0.13.0
+## v0.13.0
 
 - **Breaking changes**:
   - `rustls` is now the default TLS backend, instead of `native-tls`.
@@ -235,7 +1014,7 @@
 - Fix panic if `http2` feature disabled but TLS negotiated h2 in ALPN.
 - Fix `Display` for `Error` to not include its source error.
 
-# v0.12.0
+## v0.12.0
 
 - Upgrade to `hyper`, `http`, and `http-body` v1.
 - Add better support for converting to and from `http::Request` and `http::Response`.
@@ -425,7 +1204,7 @@
 - Fix connection pool idle reaping by enabling hyper's `runtime` feature.
 - (wasm) Add `Request::new()` constructor.
 
-# v0.11.0
+## v0.11.0
 
 - Change `multipart` to be an optional cargo feature.
 - Remove deprecated methods.
@@ -515,7 +1294,7 @@
 - (wasm) Add `RequestBuilder::fetch_mode_no_cors()` option.
 - (wasm) Add `Response::url()` getter method.
 
-# v0.10.0
+## v0.10.0
 
 - Add `std::future::Future` support.
 - Add `wasm32-unknown-unknown` support (with fewer features).
@@ -710,7 +1489,7 @@
 - Remove body-related headers when redirect changes a `POST` into a `GET`.
 - Reduce memory size of `Response` and `Error` significantly.
 
-# v0.9.0
+## v0.9.0
 
 ### Features
 
@@ -862,7 +1641,7 @@
 - Add `Response::text` as shortcut to read the full body into a `String`.
 - Add `Response::copy_to` as shortcut for `std::io::copy`.
 
-# v0.8.0
+## v0.8.0
 
 ### Features
 
@@ -911,7 +1690,7 @@
 - fix remove accidental `println`s in the sending of a body
 - some documentation improvements
 
-# v0.7.0
+## v0.7.0
 
 ### Features
 
@@ -961,7 +1740,7 @@
 
 - adds `Error::get_ref` to get the underlying error that may have occurred. Includes a `'static` bounds, which allows for downcasting (as opposed to `Error::cause`).
 
-# v0.6.0
+## v0.6.0
 
 ### Features
 
@@ -987,7 +1766,7 @@
 
 - add `Clone` implementation for `Client`
 
-# v0.5.0
+## v0.5.0
 
 ### Features
 
@@ -1001,15 +1780,15 @@
 
 The only breaking change is a behavioral one, all programs should still compile without modification. The automatic GZIP decoding could interfere in cases where a user was expecting the GZIP bytes, either to save to a file or decode themselves. To restore this functionality, set `client.gzip(false)`. 
 
-# v0.4.0
+## v0.4.0
 
 - updated to serde 0.9
 
-# v0.3.0
+## v0.3.0
 
 - updated to hyper 0.10
 
-# v0.2.0
+## v0.2.0
 
 ### Features
 - add `Response.json()` method (https://github.com/seanmonstar/reqwest/commit/2d10ecc99e2aaed66616294baaf65380b446e1c6)
@@ -1023,7 +1802,3 @@ The only breaking change is a behavioral one, all programs should still compile 
 ### Breaking Changes
 - `Error::Serialize` now has a `Box<StdError + Send + Sync>` instead of `Box<StdError>`
 - `RequestBuilder` no longer has an associated lifetime (was `RequestBuilder<'a>`)
-
-# v0.1.0
-
-Initial release: http://seanmonstar.com/post/153221119046/introducing-reqwest

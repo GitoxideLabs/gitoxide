@@ -1,5 +1,154 @@
 
 
+## 0.3.5 (2027-01-02)
+
+### New Features
+
+- <csr-id-58eab5330302016734d38f613ec667573fd997f4/> support custom tokenizers in per-hunk word diffs
+  <!-- agent -->
+  Git compares words within each contiguous block of changed lines.
+  Tokenizing whole files instead can hide a word moved across an
+  unchanged blank line: the word sequence stays the same.
+  
+  Add `Hunk::word_diff_with()` so callers can define word boundaries
+  without duplicating the Myers diff, post-processing or buffer reuse
+  in `Hunk::latin_word_diff()`. Keep the latter as the convenience
+  method for the built-in tokenizer.
+  
+  This lets `gix-diff` supply language-specific patterns without adding
+  a regex dependency to `gix-imara-diff`. Test both borrowed non-UTF-8
+  words and owned words normalized by the tokenizer.
+
+### Bug Fixes
+
+- <csr-id-f53915353950f4b335af83e1a8b9f1b6f13fc802/> reuse histogram occurrences across common-suffix splits
+  Another case of extreme meat-proxying - assuming the tests cover everything.
+  
+  <!-- agent -->
+  An unchanged tail of distinct pairs could defeat the cache because each token
+  occurred below the seed limit. The histogram rebuilt and searched that tail
+  at each split even after a unique prefix anchor made the tail ineligible.
+  
+  Index the common suffix once after the first split and retain candidate order
+  with a forward cursor for each occurrence count. Clip occurrences as the
+  active range shrinks and combine suffix and prefix counts before trying seeds.
+  
+  With 1,000 edits before 500,000 paired lines, release compute time fell from
+  1.19 s to 8.7 ms. The paired and overlapping-tail fixtures matched the Git
+  checkout's hunks, as did 30,988 differential comparisons. The affected
+  crate tests passed.
+- <csr-id-c726fd41f0179c5a21b24df5c6a63be3155dcdbb/> make histogram diffs match `git diff --histogram`
+  The histogram diff and its postprocessing differed from Git's `xdiff/` in four steps,
+  so hunks could differ from `git diff --histogram` for the same input:
+  
+  1. After a match, skip later occurrences of its first line up to the end of the match in
+     the old file, like `xdiff/xhistogram.c`. The comparison used the end in the new file.
+  2. Accept lines with up to 64 occurrences as anchors, like Git, instead of 63. The list
+     pool needs one more size class to hold `MAX_CHAIN_LEN + 1` positions.
+  3. Don't strip the common prefix and suffix before a histogram diff. Git doesn't, and
+     stripping changes which lines histogram anchors.
+  4. Diff a change group again with Myers if it moved while sliding and the group in the
+     other file isn't empty, for histogram diffs only, as Git 2.54 does in
+     `xdl_change_compact()`.
+  
+  `make_histogram_baseline.sh` has one case for each step, and its reverse. The tests
+  compare the hunks with Git's, with and without the indent heuristic. Each case fails
+  without its step.
+  
+  The motivation is Diffy (https://github.com/daniel-kindl/diffy), a review app that stores
+  comments at hunk positions and needs hunks identical to `git diff --histogram`.
+
+### Performance
+
+- <csr-id-8e90d2ef521252dcca97eae97be9073e5beffc12/> reuse histogram data for shared blocks
+  Meat-proxy rubber stamp. I have no idea if this is good or not, and it would
+  take too long to try to find out.
+  Given everything, I'd think it's good, and the performance numbers certainly
+  speak very clearly. Most importantly I hope that this algorithm is very resistent
+  against adversarial input, as it's used when encountering repos with
+  reduced trust.
+  
+  <!-- agent -->
+  A changed or appended final line could leave a long shared block outside
+  common-suffix alignment, forcing the histogram to scan it at every split.
+  Index the largest common block after the first match, checking alignment
+  at both ends. Keep the original before occurrence counts and search order
+  across the block and the surrounding lines. Account for overlap when every
+  eligible cached token also occurs outside the block. Keep the uncached
+  search on the direct occurrence path and reuse the seed count for lookup.
+  
+  Add a `histogram` Criterion target in `gix-diff` covering source-like edits,
+  dense and sparse replacements, paired and repetitive tails, overlapping
+  tokens, terminal edits, and re-diffing a large shifted group followed by
+  small groups. Fixture setup and correctness checks are outside timing.
+  
+  On the 50,000-line controls, replacing the final line took 0.47 ms and
+  appending one took 0.54 ms. On `main` those cases took 9.92 and 9.77 ms.
+  The overlapping tail fell from 8.15 ms on `28731f5` to 1.14 ms, and the
+  dense edits without a shared tail fell from 13.96 to 8.74 ms. `main` took
+  0.86 and 7.47 ms respectively. The 250,000-line paired tail took 3.07 ms
+  with Git-compatible seed counts and 0.56 ms on `main` with common-end
+  trimming.
+  
+  ### In-process comparison with Git
+  
+  On arm64 macOS, a runner linked to Git `f7de81456940` called
+  `xdl_do_histogram_diff()` on prepared records and `xdl_diff()` on resident
+  file bytes. Gitoxide ran the equivalent pre-interned histogram and full
+  diff on the same inputs. Full-diff timing includes line classification,
+  change compaction, and hunk collection. Both timers exclude file reads,
+  process launch, and patch formatting. Each number is the median of nine
+  iterations, in milliseconds. All 12 cases matched exact hunk ranges.
+  
+  | Workload | Git histogram | Gitoxide histogram | Git full diff | Gitoxide full diff |
+  |---|---:|---:|---:|---:|
+  | Source-like edits, 2,048 functions | 1.98 | **0.96** | 2.24 | **1.20** |
+  | Sparse edits without a shared tail, 8,192 lines | 0.18 | **0.08** | 0.30 | **0.21** |
+  | Dense edits without a shared tail, 4,000 lines | 17.10 | **9.20** | 17.09 | **9.27** |
+  | Paired shared tail, 125,000 lines | 84.83 | **1.25** | 87.62 | **3.42** |
+  | Paired shared tail, 250,000 lines | 337.19 | **3.11** | 341.82 | **7.84** |
+  | Paired block before a changed final line, 50,000 lines | 17.79 | **0.47** | 18.47 | **1.31** |
+  | Paired block before an appended line, 50,000 lines | 17.72 | **0.56** | 18.64 | **1.41** |
+  | Alternating shared tail, 250,000 lines | 344.14 | **2.33** | 346.78 | **5.94** |
+  | Mixed-frequency shared tail, 250,000 lines | 379.87 | **3.00** | 383.24 | **6.46** |
+  | Overlapping tail, 25,000 lines | 7.52 | **1.14** | 8.15 | **1.79** |
+  | Overlapping tail, 50,000 lines | 15.24 | **2.26** | 16.46 | **3.60** |
+  | Large shifted group followed by 1,000 small ones | 8.72 | **4.99** | 12.05 | **9.62** |
+  
+  Check the block boundaries, clipping, and shifted alignment against Git
+  `f7de8145694`. Match exact hunks on 12,370 Git comparisons and preserve the
+  previous hunks on 150,000 generated pairs, both raw and postprocessed.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 11 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 4 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3449 from GitoxideLabs/fix-curl-redirect ([`2df43bb`](https://github.com/GitoxideLabs/gitoxide/commit/2df43bb25904906a7a691a028e069637e41b1e26))
+  - Support custom tokenizers in per-hunk word diffs ([`58eab53`](https://github.com/GitoxideLabs/gitoxide/commit/58eab5330302016734d38f613ec667573fd997f4))
+  - Merge pull request #3357 from GitoxideLabs/flaky-ci-fix ([`86fdd7e`](https://github.com/GitoxideLabs/gitoxide/commit/86fdd7e03275acacbb5b2ded4622cee0608b640c))
+  - Bound the clusterfuzz diff replay under CI load ([`460a4a9`](https://github.com/GitoxideLabs/gitoxide/commit/460a4a925bb16ec5107af739703f27212fcb234a))
+  - Merge pull request #3246 from daniel-kindl/fix-histogram-git-parity ([`2bcb31d`](https://github.com/GitoxideLabs/gitoxide/commit/2bcb31df9f05fb1375e82f76521ac16ed5dbdf09))
+  - Reuse histogram data for shared blocks ([`8e90d2e`](https://github.com/GitoxideLabs/gitoxide/commit/8e90d2ef521252dcca97eae97be9073e5beffc12))
+  - Reuse histogram occurrences across common-suffix splits ([`f539153`](https://github.com/GitoxideLabs/gitoxide/commit/f53915353950f4b335af83e1a8b9f1b6f13fc802))
+  - Review ([`c6cba81`](https://github.com/GitoxideLabs/gitoxide/commit/c6cba814e7928da31b73753f26153749740f52f1))
+  - Diff shifted groups again with compact tokens ([`aca67aa`](https://github.com/GitoxideLabs/gitoxide/commit/aca67aa158ec1c3a42d5bb7ea321828f94efc309))
+  - Make histogram diffs match `git diff --histogram` ([`c726fd4`](https://github.com/GitoxideLabs/gitoxide/commit/c726fd41f0179c5a21b24df5c6a63be3155dcdbb))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.3.4 (2026-11-22)
 
 ### Performance
@@ -25,7 +174,7 @@
 
 <csr-read-only-do-not-edit/>
 
-- 15 commits contributed to the release.
+- 16 commits contributed to the release.
 - 31 days passed between releases.
 - 1 commit was understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -43,6 +192,7 @@
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3191 from GitoxideLabs/notify-and-more ([`ab7c5dc`](https://github.com/GitoxideLabs/gitoxide/commit/ab7c5dc0596943b42fe9294813a8cdc0383c403a))
   - Thanks clippy ([`1ebd8f2`](https://github.com/GitoxideLabs/gitoxide/commit/1ebd8f2c4c7283d17cff81cfe8a2b11f97d94d5c))

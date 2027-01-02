@@ -5,6 +5,140 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.15.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-9d3325e6cc9daefbb20384dfe18d126394911eb6/> add `canonicalize()` for existing absolute paths
+  <!-- agent -->
+  Unlike Git-style `realpath()`, native resolution requires an existing path.
+  Reject relative inputs before filesystem access and return an immutable
+  `Canonical` so callers can reuse the result without consulting the CWD.
+  
+  Use physical spelling for worktree relocation, removal and alias checks.
+  When adding a worktree, resolve its destination only if an existing
+  registration could refer to it under a different spelling.
+- <csr-id-12f7f4b5d750310a426902428d6dd2409e90cdf0/> add `strip_verbatim_prefix_on_windows()`
+  <!-- agent -->
+  Git writes ordinary drive paths while Rust canonicalization can return
+  verbatim paths. Share the conversion used by `gix-discover` without
+  changing the namespace-preserving behavior of `realpath()`.
+- <csr-id-4458b253fa5dd7075987e45db5aff1d67963b32b/> check Windows drive paths on any platform
+  <!-- agent -->
+  SCP-like URL parsing needs to recognize Windows paths such as
+  `C:/repos/team@[archive]/repo.git` before looking for a host separator.
+  Export `is_valid_windows_drive_path()` so callers can check the syntax
+  without accessing the filesystem.
+  
+  Require a prefix recognized by `windows_drive_prefix()` and pass the
+  remainder to `gix_validate::path::is_valid_windows_path_without_drive()`.
+  This covers absolute and drive-relative paths, including bare drives
+  and Unicode drive prefixes.
+- <csr-id-53c28aa43ae61cd2be122020983a6c3d762918e3/> report symlinks followed during path resolution
+  <!-- agent -->
+  A cleanup walk can make an alternate index inaccessible by removing
+  a symlink along its configured path. Add `realpath_opts_visit_symlinks()`
+  so callers can record each link before following it. A visitor error
+  stops resolution.
+  
+  Use the component walker for visitor calls even with `MAX_SYMLINKS`
+  on Windows, where native whole-path lookup can cancel a link component
+  followed by `..`. Extend the platform-order test to check both the
+  reported link and the component-wise result with the default limit.
+- <csr-id-ce28b62fc4814e9c08aca8ce5b50fd7b280bbcfa/> match Git path resolution for missing components
+  I hope this is it now, and the `realpath()` variants are now working
+  just like the ones in Git.
+  
+  <!-- agent -->
+  Callers such as the object alternate resolver need to reject a missing
+  component before `..` can erase it. Other callers, such as repository
+  notifications, need to resolve paths whose parent directories do not
+  exist yet.
+  
+  Add `realpath_strict()` with the missing-leaf policy of the ordinary Git
+  resolver. Continue to allow multiple missing components in `realpath()`
+  and `realpath_opts()`, as in the forgiving resolver. Both modes propagate
+  lookup errors other than `NotFound` and handle `.` and `..` without
+  requiring the preceding component to be a directory.
+
+### Bug Fixes
+
+- <csr-id-ff7e38fc89f3d75cab7a0b68db34dd8b6a93746c/> leave the filesystem root unchanged on parent traversal
+  Git leaves the root unchanged when `strip_last_component()` cannot
+  ascend any further. Rejecting such paths made valid symlink targets
+  and gitfiles fail discovery and required a second lookup on Unix.
+  
+  Match Git in the shared component walker for both strict and forgiving
+  resolution. Still reject exhausted relative bases and preserve the
+  special handling of Windows virtual drive roots.
+- <csr-id-7d0cc24c333ef1e83e68707fc944e2d450177e90/> use native Windows resolution and preserve verbatim paths
+  <!-- agent -->
+  Git for Windows can open an alternate through `missing/..`, which the
+  strict component walker rejects. Walking components first also changes
+  the meaning of `link/..` and can retain casing that misses a
+  case-sensitive `gitdir:` include.
+  
+  Try native whole-path lookup first at the default symlink limit to
+  match Git's resolution order and recover the filesystem's spelling.
+  Preserve the verbatim namespace and resolve missing leaves through
+  their existing parents. Use the component walker if native lookup
+  fails or the caller supplies a custom symlink limit.
+
+### Changed (BREAKING)
+
+- <csr-id-034f8c5fdec29340c38d1d0d18759dff42e0a40a/> require an explicit working directory for `realpath()`
+  <!-- agent -->
+  Repositories capture their working directory when opened. Looking up the
+  process directory again during path resolution could send a relative
+  worktree destination or configuration include somewhere else after a
+  change of directory.
+  
+  Use `realpath(path, cwd)` for forgiving resolution and require an absolute
+  `cwd` in all cases. Replace `realpath_opts()`, `realpath_strict()` and
+  `realpath_opts_visit_symlinks()` with `realpath::Options::resolve()`.
+  Apply optional Unicode precomposition after following symlinks so visitors
+  see the actual links and comparisons use the repository spelling.
+  
+  Pass the captured directory through repository operations, including
+  `gix_worktree::add::Context`. Cover changes of process directory, relative
+  includes and decomposed symlink targets in regression tests.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 17 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 8 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Add `canonicalize()` for existing absolute paths ([`9d3325e`](https://github.com/GitoxideLabs/gitoxide/commit/9d3325e6cc9daefbb20384dfe18d126394911eb6))
+  - Require an explicit working directory for `realpath()` ([`034f8c5`](https://github.com/GitoxideLabs/gitoxide/commit/034f8c5fdec29340c38d1d0d18759dff42e0a40a))
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Leave the filesystem root unchanged on parent traversal ([`ff7e38f`](https://github.com/GitoxideLabs/gitoxide/commit/ff7e38fc89f3d75cab7a0b68db34dd8b6a93746c))
+  - Merge pull request #3376 from GitoxideLabs/ein-organise-fix ([`5bfba9e`](https://github.com/GitoxideLabs/gitoxide/commit/5bfba9e7ba5f4436f4b269a409d5a7187c02884f))
+  - Add `strip_verbatim_prefix_on_windows()` ([`12f7f4b`](https://github.com/GitoxideLabs/gitoxide/commit/12f7f4b5d750310a426902428d6dd2409e90cdf0))
+  - Merge pull request #3341 from Meloneat/fix-gix-url-scp-bracket-host-anywhere ([`9966038`](https://github.com/GitoxideLabs/gitoxide/commit/99660380682000a893a75c6070faf42f3afe4b0b))
+  - Check Windows drive paths on any platform ([`4458b25`](https://github.com/GitoxideLabs/gitoxide/commit/4458b253fa5dd7075987e45db5aff1d67963b32b))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Upgrade Windows-specific dependencies ([`ecd4606`](https://github.com/GitoxideLabs/gitoxide/commit/ecd4606e82d904c63c466e90fbec627be76cd4ce))
+  - Merge pull request #3314 from GitoxideLabs/supersede-3287 ([`d66464e`](https://github.com/GitoxideLabs/gitoxide/commit/d66464e8fd8a7d53b361622e1e810b41b990fcd6))
+  - Report symlinks followed during path resolution ([`53c28aa`](https://github.com/GitoxideLabs/gitoxide/commit/53c28aa43ae61cd2be122020983a6c3d762918e3))
+  - Merge pull request #3328 from GitoxideLabs/sharednet-review/5da5bfb1-F-18 ([`a7f25d2`](https://github.com/GitoxideLabs/gitoxide/commit/a7f25d257108f597ea24242b22088a52eb9509d7))
+  - Use native Windows resolution and preserve verbatim paths ([`7d0cc24`](https://github.com/GitoxideLabs/gitoxide/commit/7d0cc24c333ef1e83e68707fc944e2d450177e90))
+  - Match Git path resolution for missing components ([`ce28b62`](https://github.com/GitoxideLabs/gitoxide/commit/ce28b62fc4814e9c08aca8ce5b50fd7b280bbcfa))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.14.2 (2026-11-22)
 
 ### New Features
@@ -397,7 +531,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 36 commits contributed to the release.
+- 37 commits contributed to the release.
 - 31 days passed between releases.
 - 20 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3182](https://github.com/GitoxideLabs/gitoxide/issues/3182)
@@ -411,6 +545,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3182](https://github.com/GitoxideLabs/gitoxide/issues/3182)**
   - Infer known Unix config paths without running Git ([`499a855`](https://github.com/GitoxideLabs/gitoxide/commit/499a85577be6718f0fb66e918feddacaeae8a9d8))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))

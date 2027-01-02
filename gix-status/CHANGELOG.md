@@ -5,6 +5,200 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.39.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-cae0dc8e495689a86022463484da6ce9186f3a34/> track rewrites from collected worktree status
+  <!-- agent -->
+  A caller that caches worktree status needs to recompute rename and copy
+  pairs after a partial refresh without walking the whole worktree again.
+  Expose `index_as_worktree_with_renames::track_rewrites()` for the raw
+  modifications and directory entries already collected by the caller.
+  
+  Use the same candidate hashing, clean filters, attributes, similarity
+  and copy policies, and sorting for the streaming and cached paths.
+  Document the need for a complete candidate set and the handling of
+  partial output on cancellation or error. Exercise filter parity and
+  validation of cached entries through the public API.
+
+### Bug Fixes
+
+- <csr-id-c523b973a2c2b2c95f56ffa9d25a3105bf0c9b70/> skip CRLF round-trip checks when comparing files
+  <!-- agent -->
+  Git compares normalized worktree contents without applying the CRLF
+  check used for staging. Use the same policy for indexed files and
+  rewrite detection, and restore the diff cache's policy after scoring.
+  
+  Exercise tracked CRLF files with `core.safecrlf=true` against Git's
+  status output.
+- <csr-id-d183a46b7c4f2caf7b75184fc2af792e1f11d159/> keep Windows DOS device names out of rename detection
+  <!-- agent -->
+  GitButler reported an empty worktree when an untracked `nul` file was
+  present on Windows. A directory walk can see the real file while an
+  open resolves to the device. The metadata query can fail, or a clean
+  conversion can produce an empty blob and a false rename.
+  
+  Keep the untracked entry visible even to visitors that abort on the
+  first error. Check every path component before filtering or hashing.
+  Keep directory walk entries without a blob ID out of the tracker too,
+  as similarity scoring can otherwise reopen them.
+  
+  Port `ec2c2f1a4c9f9cd869cf6c4de79b1bfd84522d6c` to the typed status
+  visitor API. Exercise sorted and streamed status with both settings
+  of `core.autocrlf`. Check that an ordinary rename still matches, the
+  empty deletion stays separate and the reserved names follow Git's
+  untracked output. Outside Windows both files remain candidates.
+  
+  See https://github.com/gitbutlerapp/gitbutler/issues/12191 and
+  https://github.com/GitoxideLabs/gitoxide/pull/3366.
+- <csr-id-07ea79b715d133dd9e6bf6bbd43f94b9b2ee002b/> honor strict clean filters in worktree scans
+  <!-- agent -->
+  For callers that opt into strict cleaning, a raw size difference is
+  not proof of a modification: the clean filter can restore the exact
+  bytes stored in the index. Let `FastEq` compare the cleaned contents
+  instead of taking its size shortcut in that case.
+  
+  When cleaning fails, report the tracked path or rewrite candidate via
+  `visit_entry_error` so unrelated changes remain visible. If cancellation
+  was requested during filtering, retain the original failure in the
+  cancellation error.
+- <csr-id-b62a38a88c5cd7c08aad7f3c818a289e8637753f/> keep unreadable files out of rename scoring
+  <!-- agent -->
+  An unreadable untracked file was correctly left without a content ID. With a
+  deleted file in the same scan, similarity scoring then reopened the unavailable
+  content and aborted status. Forward the known directory entry directly in both
+  sorted and streaming mode so the deletion and untracked file remain observable.
+- <csr-id-3a37e63921bb6c578ee76436cf91c38e3a48c150/> keep scanning after worktree entry access errors
+  <!-- agent -->
+  An inaccessible tracked file used to hide changes to readable siblings,
+  including changes already queued in the same worker chunk. Let visitors handle
+  a path-specific error while strict visitors continue to propagate it. The status
+  iterator delivers these errors in both threading configurations, and the CLI
+  prints their causes alongside the available status.
+  
+  Preserve the index timestamp after an incomplete comparison so that refreshing
+  an unrelated entry cannot hide a racily clean file. A dirty check can still use
+  a known change, but requires a complete comparison to report a clean tree.
+
+### Changed (BREAKING)
+
+- <csr-id-9587580afc9163da1f16bf7b9b2c3536c9017736/> record worktree entry errors alongside changes
+  <!-- agent -->
+  A single unreadable file or failed clean filter could hide unrelated
+  worktree changes. Even a file that hashed successfully could fail on
+  the second read during rename detection, losing all buffered results.
+  
+  Report failures as `Exn<EntryError>` so visitors can inspect the native
+  path, Git path and index position directly and retain the cause. Pass
+  the Git spelling through from the directory walk when available.
+  Reconstructing it from a diagnostic path can identify the wrong file.
+  
+  Both recorders continue after an entry fails. Keeping failures in
+  `records` makes callers handle each result and prevents a scan with
+  only failures from looking empty. Preserve visitor order. With sorting
+  enabled, errors arrive before the buffered, sorted entries.
+  
+  Scan setup failures and cancellation still stop the operation. The
+  status iterator suppresses index refresh after an incomplete scan
+  to avoid hiding racy changes.
+- <csr-id-d37956e5f7dbff5be732b0738922229ba4715203/> take cancellation predicates and honor visitor breaks
+  These changes make status interruption more responsive and more flexible
+  thanks to closure callbacks.
+  
+  <!-- agent -->
+  A collector that wants only the first change or loses its receiver
+  needs to tell the scan to stop. Return `ControlFlow<()>` from
+  `VisitEntry::visit_entry()` so `Break(())` stops both streamed and
+  sorted delivery and reports cancellation. The parallel `gix` collector
+  breaks when sending an item fails.
+  
+  Supply a `Fn() -> bool + Sync` argument to both scan entry points
+  in place of `Context::should_interrupt`. Combine the predicate with
+  the visitor's stop request for the tracked-file scan, directory walk,
+  and rewrite candidate hashing. The tracked-only scan returns counts
+  for the entries processed so far.
+  
+  Check for cancellation before processing queued rewrite candidates.
+  When cancellation skips matching, retain failures from the directory
+  walk and tracked-file scan. Convert panics reported by worker joins
+  into errors. Count symlink metadata calls locally and update the
+  shared total once per chunk.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-a96fdda8d79f09876b176f6bce0ae2afa483ccee/> treat Windows directory junctions like Git
+  Breaking as `SymlinkCheck::new(..., junction)` now takes junction configuration.
+  
+  <!-- agent -->
+  Replacing a tracked directory with a Windows junction to the same files
+  made status report its contents as removed. The report in PR #3331 came
+  from a Windows Git GUI where Stage All could stage deletions for files
+  still present on disk. Default status also listed the junction as an
+  untracked link and missed untracked files beneath it.
+  
+  Use confirmed junction classification for indexed paths, their ancestors,
+  and built-in submodule status. Classify indexed paths after cache and
+  live metadata converge so both sources reach directory handling. Let the
+  read-only untracked walk follow junctions. Public containment checks,
+  direct submodule lookups, and deletion walks still treat them as links.
+  
+  The fixtures compare with Git for Windows 2.56.0.windows.3 for modified
+  and untracked files beneath junctions, dirty configured and unconfigured
+  gitlinks, and junctions at indexed file and gitlink paths. In Git for
+  Windows at `37ca58d2ea`, status and submodule checkout validation use
+  `lstat()`. Its directory enumeration distinguishes junctions from
+  symlinks by reparse tag.
+  
+  Supersedes https://github.com/GitoxideLabs/gitoxide/pull/3331
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 27 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 9 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 1 unique issue was worked on: [#3333](https://github.com/GitoxideLabs/gitoxide/issues/3333)
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **[#3333](https://github.com/GitoxideLabs/gitoxide/issues/3333)**
+  - Keep scanning after worktree entry access errors ([`3a37e63`](https://github.com/GitoxideLabs/gitoxide/commit/3a37e63921bb6c578ee76436cf91c38e3a48c150))
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3392 from GitoxideLabs/implicit-core-autocrlf ([`47d1db0`](https://github.com/GitoxideLabs/gitoxide/commit/47d1db0d9049a8ad67f9976c426ddf682bfbcb8f))
+  - Skip CRLF round-trip checks when comparing files ([`c523b97`](https://github.com/GitoxideLabs/gitoxide/commit/c523b973a2c2b2c95f56ffa9d25a3105bf0c9b70))
+  - Merge pull request #3381 from GitoxideLabs/gix-index-improvements ([`97af4a7`](https://github.com/GitoxideLabs/gitoxide/commit/97af4a7160c52596588a880161b07ead194f67fb))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Track rewrites from collected worktree status ([`cae0dc8`](https://github.com/GitoxideLabs/gitoxide/commit/cae0dc8e495689a86022463484da6ce9186f3a34))
+  - Merge pull request #3365 from GitoxideLabs/pathspec-improvements ([`3a268c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a268c29b2bf0e9abb56322522b383a3524dbfb1))
+  - Keep Windows DOS device names out of rename detection ([`d183a46`](https://github.com/GitoxideLabs/gitoxide/commit/d183a46b7c4f2caf7b75184fc2af792e1f11d159))
+  - Record worktree entry errors alongside changes ([`9587580`](https://github.com/GitoxideLabs/gitoxide/commit/9587580afc9163da1f16bf7b9b2c3536c9017736))
+  - Merge pull request #3343 from GitoxideLabs/status-filter-skip ([`f8a4df3`](https://github.com/GitoxideLabs/gitoxide/commit/f8a4df3e1860e883a6f154b22b762496de140a8d))
+  - Honor strict clean filters in worktree scans ([`07ea79b`](https://github.com/GitoxideLabs/gitoxide/commit/07ea79b715d133dd9e6bf6bbd43f94b9b2ee002b))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Upgrade Windows-specific dependencies ([`ecd4606`](https://github.com/GitoxideLabs/gitoxide/commit/ecd4606e82d904c63c466e90fbec627be76cd4ce))
+  - Update dependencies ([`ff70660`](https://github.com/GitoxideLabs/gitoxide/commit/ff70660df6cd4a2ef925f84fe3ede4cdbe55b5bf))
+  - Merge pull request #3335 from GitoxideLabs/status-failure-resistance ([`6474ab7`](https://github.com/GitoxideLabs/gitoxide/commit/6474ab7f5a1479b6f70d1db17ed5f25a08102419))
+  - Keep unreadable files out of rename scoring ([`b62a38a`](https://github.com/GitoxideLabs/gitoxide/commit/b62a38a88c5cd7c08aad7f3c818a289e8637753f))
+  - Merge pull request #3332 from GitoxideLabs/windows-junctions ([`eb52b2c`](https://github.com/GitoxideLabs/gitoxide/commit/eb52b2c9ee9a8ac1ecaa567e5ed3e2991b9d90ac))
+  - Treat Windows directory junctions like Git ([`a96fdda`](https://github.com/GitoxideLabs/gitoxide/commit/a96fdda8d79f09876b176f6bce0ae2afa483ccee))
+  - Merge pull request #3314 from GitoxideLabs/supersede-3287 ([`d66464e`](https://github.com/GitoxideLabs/gitoxide/commit/d66464e8fd8a7d53b361622e1e810b41b990fcd6))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Review ([`1798785`](https://github.com/GitoxideLabs/gitoxide/commit/17987850c77631aac53f66f25d1d0050be4bbcbc))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Take cancellation predicates and honor visitor breaks ([`d37956e`](https://github.com/GitoxideLabs/gitoxide/commit/d37956e5f7dbff5be732b0738922229ba4715203))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.38.0 (2026-11-22)
 
 ### Performance
@@ -163,7 +357,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 27 commits contributed to the release.
+- 28 commits contributed to the release.
 - 31 days passed between releases.
 - 5 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3185](https://github.com/GitoxideLabs/gitoxide/issues/3185)
@@ -177,6 +371,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3185](https://github.com/GitoxideLabs/gitoxide/issues/3185)**
   - Cap automatic macOS modification checks at three threads ([`eaed082`](https://github.com/GitoxideLabs/gitoxide/commit/eaed0826a6606deac5ac5e8d6ab75e89cb6ee125))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))

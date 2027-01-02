@@ -5,6 +5,85 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.25.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-70e77781a759a9cecae72f7e9a84cd7254f469c2/> wire up `document-features` in crate-root docs
+  `gix-merge/Cargo.toml` declared the optional `document-features`
+  dependency, `##` feature comments, and `[package.metadata.docs.rs]`
+  enabling `document-features`, plus a `cargo-machete` ignore claiming it
+  was used under `all(doc, feature = "document-features")`, but
+  `gix-merge/src/lib.rs` never invoked `document_features!()` or enabled
+  `feature(doc_cfg)`.
+  
+  Invoke `::document_features::document_features!()` and enable
+  `feature(doc_cfg)` in `gix-merge/src/lib.rs`, and remove the now-unused
+  `cargo-machete` ignore entry.
+
+### Bug Fixes
+
+- <csr-id-133a26a6140a96ca93f7b1816541f52f9c156b5d/> skip CRLF round-trip checks during renormalization
+  <!-- agent -->
+  Git's `renormalize_buffer()` can normalize existing data without a
+  round-trip check. Match that behavior while keeping the configured
+  check for ordinary conversions.
+  
+  Compare the renormalized merge tree with Git and verify that switching
+  conversion modes preserves the staging check for `ToGit`.
+- <csr-id-d62a61520ed64738fc5325551fb375d2ab576d2c/> limit directory rename votes to relevant removals
+  If one side moves files out of `a/b/` but keeps `a/`, adding `a/new`
+  should not make `a/b/` a directory rename source. Treating that addition
+  as relevant can report a split where `git merge-tree` merges cleanly, or
+  move an addition under `a/b/` to the wrong place.
+  
+  Determine relevance from the three input trees before counting votes.
+  Like Git's `merge-ort.c`, mark a removed directory when the opposite side
+  adds a leaf directly inside it, then propagate relevance to its removed
+  descendants. A child removed on both sides inherits relevance on both,
+  even if the parent was removed on only one. Count direct renames for
+  inherited relevance, but count suffix-matching indirect votes only for
+  directly relevant directories, as in Git's `diffcore-rename.c`.
+  
+  Compare the resulting trees, index stages, conflict status and split
+  source paths with `git merge-tree` across all three directory rename
+  policies and both merge directions.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 16 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 3 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3392 from GitoxideLabs/implicit-core-autocrlf ([`47d1db0`](https://github.com/GitoxideLabs/gitoxide/commit/47d1db0d9049a8ad67f9976c426ddf682bfbcb8f))
+  - Skip CRLF round-trip checks during renormalization ([`133a26a`](https://github.com/GitoxideLabs/gitoxide/commit/133a26a6140a96ca93f7b1816541f52f9c156b5d))
+  - Merge pull request #3412 from izzetemredemir/unset-worktree-encoding ([`fed0e3f`](https://github.com/GitoxideLabs/gitoxide/commit/fed0e3ffb5013fd9ab29e206d88ef99a4bd7f550))
+  - Merge pull request #3378 from EliahKagan/copilot/run-ci/ci-document-features-docs ([`1eaf16a`](https://github.com/GitoxideLabs/gitoxide/commit/1eaf16a318cb300cbbea6d510b08510ed938d721))
+  - Wire up `document-features` in crate-root docs ([`70e7778`](https://github.com/GitoxideLabs/gitoxide/commit/70e77781a759a9cecae72f7e9a84cd7254f469c2))
+  - Merge pull request #3365 from GitoxideLabs/pathspec-improvements ([`3a268c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a268c29b2bf0e9abb56322522b383a3524dbfb1))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Review ([`1798785`](https://github.com/GitoxideLabs/gitoxide/commit/17987850c77631aac53f66f25d1d0050be4bbcbc))
+  - Limit directory rename votes to relevant removals ([`d62a615`](https://github.com/GitoxideLabs/gitoxide/commit/d62a61520ed64738fc5325551fb375d2ab576d2c))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3240 from GitoxideLabs/validate-pack-offsets-on-lookup ([`5f8e26f`](https://github.com/GitoxideLabs/gitoxide/commit/5f8e26f31a49b393e4357eb5109bf8d2ac196d8a))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.24.0 (2026-11-22)
 
 ### New Features
@@ -682,7 +761,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 51 commits contributed to the release.
+- 52 commits contributed to the release.
 - 31 days passed between releases.
 - 27 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 3 unique issues were worked on: [#3091](https://github.com/GitoxideLabs/gitoxide/issues/3091), [#3097](https://github.com/GitoxideLabs/gitoxide/issues/3097), [#3110](https://github.com/GitoxideLabs/gitoxide/issues/3110)
@@ -700,6 +779,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3110](https://github.com/GitoxideLabs/gitoxide/issues/3110)**
   - Preserve overlapping edits when collecting text hunks ([`e1a1001`](https://github.com/GitoxideLabs/gitoxide/commit/e1a1001d0f53347a4cbbff15926511a401776437))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3228 from GitoxideLabs/tree-panic ([`aa9d8f1`](https://github.com/GitoxideLabs/gitoxide/commit/aa9d8f14ded749590bc9267b357b702837cc5035))
   - Keep ancestor directories out of symlink conflict paths ([`5f2af64`](https://github.com/GitoxideLabs/gitoxide/commit/5f2af64257d4f6c93ea334eb895514443f013634))
