@@ -115,7 +115,7 @@ pub(super) fn parse(source: &str, language: Language) -> Result<Vec<Item>> {
     }
     Ok(match language {
         Language::Rust => rust_children(tree.root_node(), &source),
-        Language::Python => python_children(tree.root_node(), &source),
+        Language::Python => python(tree.root_node(), &source),
         Language::Toml => toml_children(tree.root_node(), &source),
         Language::Markdown => markdown(tree.root_node(), &source),
     })
@@ -450,6 +450,30 @@ fn rust_parameters(parameters: Node<'_>, source: &str) -> Vec<Parameter> {
     values
 }
 
+/// Outline the Python file `source`, whose syntax tree starts at `root`.
+///
+/// Statements that aren't outlined have no item that could be marked as changed, so gather them into one. That can't tell
+/// if they moved past a declaration, but an item for each run of them would mark unchanged code as changed whenever a
+/// declaration is added in between.
+fn python(root: Node<'_>, source: &Arc<str>) -> Vec<Item> {
+    let mut items = Vec::new();
+    let mut other = Vec::new();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        if let Some(item) = python_item(node, source) {
+            items.push(item);
+        } else if !node.is_extra() {
+            // Everything but comments and line continuations.
+            other.push(text(source, node));
+        }
+    }
+    if !other.is_empty() {
+        let other: Arc<str> = other.join("\n").into();
+        items.insert(0, labeled("(top-level code)", Content::new(&other, 0..other.len())));
+    }
+    items
+}
+
 fn python_children(parent: Node<'_>, source: &Arc<str>) -> Vec<Item> {
     let mut cursor = parent.walk();
     parent
@@ -553,20 +577,25 @@ fn markdown(root: Node<'_>, source: &Arc<str>) -> Vec<Item> {
         .first()
         .map_or(source.len(), |heading| line_start(source, heading.start_byte()))];
     if !preamble.trim().is_empty() {
-        items.push(Item {
-            kind: "document",
-            name: "(document)".into(),
-            header: "(document)".into(),
-            footer: String::new(),
-            content: Content::new(source, 0..preamble.len()),
-            children: Vec::new(),
-            test_only: false,
-            contains_tests: false,
-            parameters: None,
-        });
+        items.push(labeled("(document)", Content::new(source, 0..preamble.len())));
     }
     items.extend(markdown_items(&headings, source, source.len()));
     items
+}
+
+/// An item for `content` without a declaration of its own, shown only as `label`.
+fn labeled(label: &'static str, content: Content) -> Item {
+    Item {
+        kind: label,
+        name: label.into(),
+        header: label.into(),
+        footer: String::new(),
+        content,
+        children: Vec::new(),
+        test_only: false,
+        contains_tests: false,
+        parameters: None,
+    }
 }
 
 fn markdown_headings<'a>(node: Node<'a>, headings: &mut Vec<Node<'a>>) {

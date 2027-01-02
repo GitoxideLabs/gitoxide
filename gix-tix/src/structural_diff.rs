@@ -48,7 +48,8 @@ pub(crate) fn prepare_file(repository_path: &Path, bare: bool, change: &FileChan
     let mut repository = crate::open_repository(repository_path, bare, false)?;
     repository.object_cache_size(OBJECT_CACHE_SIZE);
     let mut path = path.clone();
-    if path.lines.is_none() && !matches!(change, FileChange::Unavailable(_)) {
+    // The worktree may have changed since its status was obtained, so don't reuse the line counts.
+    if !matches!(change, FileChange::Unavailable(_)) {
         let (mut tree, mut worktree) = crate::line_diff_state(&repository)?;
         path.lines = crate::line_counts_for_change(&repository, change, &mut tree, worktree.as_mut())?;
     }
@@ -166,7 +167,12 @@ impl File {
             return false;
         }
         match &self.outline {
-            Ok(outline) => outline.has_code(options) && (self.metadata_changed || outline.has_changes(options)),
+            // If nothing in the outline changed, then what did change, such as a comment, isn't known to be test-only.
+            Ok(outline) => {
+                let all = Options::default();
+                (outline.has_code(options) || !outline.has_code(&all))
+                    && (self.metadata_changed || outline.has_changes(options) || !outline.has_changes(&all))
+            }
             Err(_) => true,
         }
     }
@@ -442,7 +448,7 @@ impl Diff {
             lines.push(Line::from(if options.hide_modifications {
                 "No additions, deletions, or renames."
             } else if options.production_only {
-                "No production file changes."
+                "No production changes to show; see the full diff."
             } else {
                 "No file changes."
             }));
@@ -494,8 +500,13 @@ impl Diff {
             match outline {
                 Ok(rendered) => {
                     if rendered.is_empty() {
+                        let message = if file.path.lines == Some((0, 0)) {
+                            "No content changes."
+                        } else {
+                            "Nothing to show in the outline; see the full diff."
+                        };
                         rows.push((
-                            Line::styled("No structural changes.", Style::default().add_modifier(Modifier::DIM)),
+                            Line::styled(message, Style::default().add_modifier(Modifier::DIM)),
                             None,
                         ));
                     }
@@ -1958,7 +1969,7 @@ mod tests {
             "implementation, values, and prose stay hidden: {output}"
         );
         assert!(
-            output.contains("No structural changes."),
+            output.contains("No content changes."),
             "mode-only and empty changes remain visible"
         );
         assert!(
@@ -2126,6 +2137,84 @@ mod tests {
     }
 
     #[test]
+    fn files_without_outline_rows_do_not_claim_to_be_unchanged() -> TestResult {
+        let repository = production_repository()?;
+        let mut diff = prepare_commit_with_repository(&repository, target(&repository, "tip", 0)?, "updated".into())?;
+        // Its mode changes as well, so it is listed even if only tests changed.
+        diff.files.retain(|file| file.path.path == "src/mode.rs");
+        let source = "
+            /// Docs
+            fn production() {}
+            #[cfg(test)]
+            fn test() {}
+        ";
+        for (after, lines, expected) in [
+            (source.to_owned(), (0, 0), "No content changes."),
+            (
+                source.replace("Docs", "Other"),
+                (1, 1),
+                "Nothing to show in the outline; see the full diff.",
+            ),
+            (
+                source.replace("test() {}", "test() { run() }"),
+                (1, 1),
+                "Nothing to show in the outline; see the full diff.",
+            ),
+        ] {
+            diff.files[0].outline = Ok(PreparedDiff::new(source, &after, Language::Rust)?);
+            diff.files[0].path.lines = Some(lines);
+            let options = Options {
+                production_only: true,
+                ..Options::default()
+            };
+            let (rows, _, _) = diff.render(&options, &Palette::PLAIN, false);
+            assert_eq!(
+                rows.last().expect("the file is listed").0.to_string(),
+                expected,
+                "changes outside the outline or hidden by a filter aren't denied: {after}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn production_only_keeps_files_whose_changes_are_not_outlined() -> TestResult {
+        let repository = production_repository()?;
+        let mut diff = prepare_commit_with_repository(&repository, target(&repository, "tip", 0)?, "updated".into())?;
+        diff.files.retain(|file| file.path.path == "src/mixed.rs");
+        let options = Options {
+            production_only: true,
+            ..Options::default()
+        };
+        let mixed = "
+            /// Docs
+            fn production() {}
+            #[cfg(test)]
+            fn test() {}
+        ";
+        let tests = "
+            // Docs
+            #[cfg(test)]
+            fn test() {}
+        ";
+        for (before, after, listed) in [
+            (mixed, mixed.replace("Docs", "Other"), true),
+            (mixed, mixed.replace("test() {}", "test() { run() }"), false),
+            ("//! Docs\n", "//! Other\n".into(), true),
+            (tests, tests.replace("Docs", "Other"), false),
+        ] {
+            diff.files[0].outline = Ok(PreparedDiff::new(before, &after, Language::Rust)?);
+            let (_, links, _) = diff.render(&options, &Palette::PLAIN, false);
+            assert_eq!(
+                links.len(),
+                usize::from(listed),
+                "changes outside the outline keep a file listed, unless only tests are outlined: {before} -> {after}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn whole_worktree_structural_diff_links_both_versions_of_a_path() -> TestResult {
         let repository = repository()?;
         let changes = crate::load_worktree_diff_changes(&repository)?;
@@ -2152,6 +2241,27 @@ mod tests {
                 "the whole outline contains {content}: {output}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_worktree_file_does_not_reuse_line_counts() -> TestResult {
+        let repository = repository()?;
+        let changes = crate::load_worktree_diff_changes(&repository)?;
+        let (change, path) = changes
+            .diffs
+            .iter()
+            .zip(&changes.paths)
+            .find(|(_, path)| path.path == "src/untracked.rs")
+            .expect("the fixture has this untracked file");
+        let worktree = repository.workdir().expect("the fixture has a worktree");
+        let mut outdated = path.clone();
+        outdated.lines = Some((0, 0));
+        let diff = prepare_file(worktree, false, change, &outdated)?;
+        assert_eq!(
+            diff.files[0].path.lines, path.lines,
+            "the counts match the contents that are shown, not an earlier version"
+        );
         Ok(())
     }
 
@@ -2337,7 +2447,7 @@ mod tests {
         };
         assert_eq!(
             text(&diff.render(&options, &Palette::default(), false).0),
-            "Changed files (0)  +0 -0\nNo production file changes.",
+            "Changed files (0)  +0 -0\nNo production changes to show; see the full diff.",
             "a selected file with only test edits has no tree entry, patch header, or false parent change"
         );
         Ok(())
