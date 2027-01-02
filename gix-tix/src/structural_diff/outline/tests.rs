@@ -1,4 +1,4 @@
-use super::{Change, Language, Options, PreparedDiff, RenderOptions};
+use super::{Change, Language, Options, PreparedDiff, RenameBudget, RenderOptions};
 use gix_testtools::TestResult;
 
 fn text(prepared: &PreparedDiff, options: &Options) -> String {
@@ -58,6 +58,7 @@ fn bodies_mark_their_declarations_without_exposing_implementation() -> TestResul
             omit_unchanged_parameters: true,
             ..RenderOptions::default()
         },
+        &mut RenameBudget::default(),
     ));
     assert!(
         compact.contains("~\tpub fn calculate(…) -> i32 { … }"),
@@ -292,6 +293,7 @@ fn renames_and_word_changes_can_be_redrawn_from_the_same_inputs() -> TestResult 
             omit_word_delimiters: true,
             ..RenderOptions::default()
         },
+        &mut RenameBudget::default(),
     );
     for (change, word) in [(Change::Removed, "i32"), (Change::Added, "u32")] {
         assert!(
@@ -351,6 +353,7 @@ fn added(flag: bool) -> bool { hidden_after() }
             omit_unchanged_parameters: true,
             ..RenderOptions::default()
         },
+        &mut RenameBudget::default(),
     ));
     for line in [
         "-    fn convert<T>(…, coordinates: (u8, u8), …, old: u16) -> T where T: Copy { … }",

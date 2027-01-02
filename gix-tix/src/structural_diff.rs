@@ -29,7 +29,7 @@ use crate::{
 
 pub(crate) mod outline;
 
-use outline::{Change, Language, Options, PreparedDiff, RenderOptions};
+use outline::{Change, Language, Options, PreparedDiff, RenameBudget, RenderOptions};
 
 pub(crate) struct Diff {
     title: BString,
@@ -390,6 +390,7 @@ impl Diff {
             omit_word_delimiters: colors.colored,
             omit_unchanged_parameters: true,
         };
+        let mut rename_budget = RenameBudget::default();
         let visible: Vec<_> = self
             .files
             .iter()
@@ -399,7 +400,7 @@ impl Diff {
                 let outline = file
                     .outline
                     .as_ref()
-                    .map(|outline| outline.render_with(options, format));
+                    .map(|outline| outline.render_with(options, format, &mut rename_budget));
                 if options.hide_modifications {
                     match file.path.kind {
                         ChangeKind::Added | ChangeKind::Deleted | ChangeKind::Renamed => {}
@@ -446,6 +447,12 @@ impl Diff {
             } else {
                 "No file changes."
             }));
+        }
+        if rename_budget.exceeded {
+            lines.push(Line::styled(
+                "Too large to find all renamed declarations.",
+                colors.warning,
+            ));
         }
         let mut file_rows = vec![None; self.files.len()];
         let mut directories = Vec::new();
@@ -1145,6 +1152,7 @@ mod tests {
                     omit_word_delimiters: true,
                     ..RenderOptions::default()
                 },
+                &mut RenameBudget::default(),
             )
             .into_iter()
             .find(|line| line.change == Change::Modified)
@@ -2339,6 +2347,49 @@ mod tests {
             text(&diff.render(&options, &Palette::default(), false).0),
             "Changed files (0)  +0 -0\nNo production file changes.",
             "a selected file with only test edits has no tree entry, patch header, or false parent change"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn all_files_share_one_budget_for_finding_renames() -> TestResult {
+        let repository = repository()?;
+        let mut diff = prepare_commit_with_repository(&repository, target(&repository, "tip", 0)?, "updated".into())?;
+        // Each `!` is a token that takes 1024 steps if thousands of them change, so each file needs two thirds of the budget.
+        let body = "!".repeat(RenameBudget::default().steps / 1024 / 3);
+        let shorter = &body[5000..];
+        diff.files.truncate(2);
+        for (index, file) in diff.files.iter_mut().enumerate() {
+            file.outline = Ok(PreparedDiff::new(
+                &format!("mod nested {{ fn old{index}() {{ \"{body}\" }} }}"),
+                &format!("mod nested {{ fn new{index}() {{ \"{shorter}\" }} }}"),
+                Language::Rust,
+            )?);
+        }
+        let options = Options {
+            find_renames: true,
+            ..Options::default()
+        };
+        let notice = "Too large to find all renamed declarations.";
+        for attempt in ["first", "repeated"] {
+            let output = text(&diff.render(&options, &Palette::PLAIN, false).0);
+            assert!(
+                output.contains("[renamed: old0 -> new0]"),
+                "the {attempt} rendering starts with the whole budget"
+            );
+            assert!(
+                !output.contains("[renamed: old1 -> new1]")
+                    && output.contains("fn old1()")
+                    && output.contains("fn new1()"),
+                "a file exceeding what is left shows plain additions and removals"
+            );
+            assert!(output.contains(notice), "missing renames are pointed out");
+        }
+        diff.files.truncate(1);
+        let output = text(&diff.render(&options, &Palette::PLAIN, false).0);
+        assert!(
+            output.contains("[renamed: old0 -> new0]") && !output.contains(notice),
+            "there is no notice if the budget suffices"
         );
         Ok(())
     }
