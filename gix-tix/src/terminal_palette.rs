@@ -359,42 +359,44 @@ mod tests {
     const MARKER: &[u8] = b"\x1b[?62;4;22c";
 
     #[test]
-    fn graphics_requires_a_matching_success_reply_and_preserves_following_input() -> gix_error::TestResult {
+    fn graphics_probe_checks_reply_and_leaves_later_input_queued() -> gix_error::TestResult {
         for (reply, supported) in [
-            (b"\x1b_Gi=2130706433;OK\x1b\\".as_slice(), true),
-            (b"\x1b_Gp=2,i=2130706433;OK\x1b\\", true),
-            (b"\x9fGi=2130706433;OK\x9c", true),
-            (b"", false),
-            (b"\x1b_Gi=2130706433;ENOTSUP\x1b\\", false),
-            (b"\x1b_Gi=7;OK\x1b\\", false),
-            (b"\x1b_Gi=7,i=2130706433;OK\x1b\\", false),
-            (b"\x1b_Gi=2130706433;OK\x07", false),
+            (b"\x1b_Gi=2130706433;OK\x1b\\".as_slice(), Some(true)),
+            (b"\x1b_Gp=2,i=2130706433;OK\x1b\\", Some(true)),
+            (b"\x9fGi=2130706433;OK\x9c", Some(true)),
+            (b"", Some(false)),
+            (b"\x1b_Gi=2130706433;ENOTSUP\x1b\\", Some(false)),
+            (b"\x1b_Gi=7;OK\x1b\\", Some(false)),
+            (b"\x1b_Gi=7,i=2130706433;OK\x1b\\", Some(false)),
+            (b"\x1b_Gi=2130706433;OK\x07", None),
         ] {
-            let mut response = reply.to_vec();
-            response.extend_from_slice(MARKER);
-            response.push(b'j');
             let mut terminal = Terminal {
-                responses: [response].into(),
+                responses: [[reply, MARKER, b"j"].concat()].into(),
+                fail_when_empty: true,
                 ..Terminal::default()
             };
+            // The fake terminal returns an error when drained, so it needs no deadline.
             let replies = query_protocol(
                 &mut terminal,
                 Instant::now(),
-                Duration::from_millis(10),
+                Duration::MAX,
                 &mut Default::default(),
                 Protocol::Graphics,
                 &mut 0,
-            )?;
-            assert_eq!(
-                replies.is_some_and(|replies| replies.graphics),
-                supported,
-                "only the probe's complete OK reply enables images: {reply:?}"
             );
-            // An unterminated APC consumes the marker as payload and reaches the deadline.
-            if reply.ends_with(b"\x07") {
-                assert!(terminal.input.is_empty(), "BEL does not terminate an APC");
-            } else {
+            if let Some(supported) = supported {
+                let replies = replies?.expect("DA1 completes the probe after a finished reply");
+                assert_eq!(
+                    replies.graphics, supported,
+                    "only the probe's complete OK reply enables images: {reply:?}"
+                );
                 assert_eq!(terminal.input, [b'j'], "DA1 leaves later typing queued");
+            } else {
+                assert_eq!(
+                    replies.err().map(|err| err.kind()),
+                    Some(io::ErrorKind::BrokenPipe),
+                    "BEL leaves the APC open, so the marker and keystroke are read as payload"
+                );
             }
             assert_eq!(
                 terminal.output,
