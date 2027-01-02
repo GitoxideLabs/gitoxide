@@ -84,3 +84,35 @@ fn invalid_value_names_fail_without_creating_a_section() {
     insta::assert_debug_snapshot!(err, "invalid value names fail without creating a section", @r#"Valid value names consist of alphanumeric characters or dashes, starting with an alphabetic character., input="not.valid""#);
     assert_eq!(file.sections().count(), 0, "validation precedes section creation");
 }
+
+#[test]
+fn setting_an_implicit_value_makes_it_explicit() -> TestResult {
+    for (key, value) in [("FileMode", "false"), ("FileMode  ", "")] {
+        let mut config = file(&format!(
+            "[core]
+             {key}\r\n"
+        ));
+        assert_eq!(
+            config.set_raw_value("core.filemode", value)?,
+            Some("".into()),
+            "{key:?} set to {value:?}: the previous value of a bare key is empty"
+        );
+        assert_eq!(
+            config.string_implicit("core.filemode"),
+            Some(Some(value.into())),
+            "{key:?} set to {value:?}: the value is explicit now"
+        );
+        let output = config.to_string();
+        assert!(
+            output.ends_with(&format!("FileMode={value}\r\n")),
+            "{key:?} set to {value:?}: a separator follows the key and the line ending stays, got {output:?}"
+        );
+        let parsed: gix_config::File = output.parse()?;
+        assert_eq!(
+            parsed.string_implicit("core.filemode"),
+            Some(Some(value.into())),
+            "{key:?} set to {value:?}: the written file reads back the same value"
+        );
+    }
+    Ok(())
+}

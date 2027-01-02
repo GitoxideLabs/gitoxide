@@ -176,8 +176,13 @@ impl SectionMut<'_> {
                 self.push_with_comment_inner(value_name, Some(value), None)?;
                 Ok(None)
             }
-            Some((key_range, value_range)) => {
-                let value_range = value_range.unwrap_or(key_range.end - 1..key_range.end);
+            Some((key_range, None)) => {
+                let mut events = self.whitespace.key_value_separators(self.backing)?;
+                events.push(Event::Value(Span::append(self.backing, &escape_value(value))?));
+                self.section.body.0.splice(key_range.start + 1..key_range.end, events);
+                Ok(Some(BString::default()))
+            }
+            Some((_, Some(value_range))) => {
                 let range_start = value_range.start;
                 let value = Span::append(self.backing, &escape_value(value))?;
                 let ret = self.remove_internal(value_range, false);
