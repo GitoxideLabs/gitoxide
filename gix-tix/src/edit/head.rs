@@ -301,26 +301,30 @@ fn spill_paths_tree(
 ) -> Result<ObjectId> {
     let parent = repo.find_tree(parent_tree)?;
     let mut editor = repo.find_tree(commit_tree)?.edit()?;
+    // Remove first, as a removed path can be the directory of a restored one.
+    for change in changes {
+        if matches!(
+            change.kind,
+            ChangeKind::Added | ChangeKind::Renamed | ChangeKind::Copied
+        ) {
+            editor.remove(&change.path)?;
+        }
+    }
     for change in changes {
         match change.kind {
-            ChangeKind::Added => {
-                editor.remove(&change.path)?;
-            }
+            ChangeKind::Added | ChangeKind::Copied => {}
             ChangeKind::Deleted | ChangeKind::Modified | ChangeKind::TypeChanged => {
                 restore_path(&parent, &mut editor, &change.path)?;
             }
-            ChangeKind::Renamed | ChangeKind::Copied => {
-                editor.remove(&change.path)?;
-                if change.kind == ChangeKind::Renamed {
-                    restore_path(
-                        &parent,
-                        &mut editor,
-                        change
-                            .source
-                            .as_ref()
-                            .ok_or_raise(|| message("a rename has no source path"))?,
-                    )?;
-                }
+            ChangeKind::Renamed => {
+                restore_path(
+                    &parent,
+                    &mut editor,
+                    change
+                        .source
+                        .as_ref()
+                        .ok_or_raise(|| message("a rename has no source path"))?,
+                )?;
             }
             ChangeKind::Unmerged => bail!("cannot spill an unmerged path"),
         }
@@ -1218,6 +1222,37 @@ pub(crate) mod tests {
         );
         assert_eq!(std::fs::read(fixture.path().join("tip"))?, b"tip\n");
         assert_eq!(git(fixture.path(), &["status", "--short"])?, b"?? tip\n");
+        Ok(())
+    }
+
+    #[test]
+    fn spilling_a_directory_replaced_by_a_file_does_not_depend_on_path_order() -> gix_testtools::Result {
+        let fixture = gix_testtools::scripted_fixture_read_only("rebase_edit.sh")?;
+        let repo = open(&fixture)?.with_object_memory();
+        let tree = |paths: &[&str]| -> gix_testtools::Result<ObjectId> {
+            let mut editor = repo.empty_tree().edit()?;
+            for path in paths {
+                editor.upsert(*path, gix::objs::tree::EntryKind::Blob, repo.write_blob(path)?)?;
+            }
+            Ok(editor.write()?.detach())
+        };
+        let parent = tree(&["dir/x", "dir/y"])?;
+        let commit = tree(&["dir"])?;
+        let mut changes = crate::load_tree_changes_without_lines(
+            &repo,
+            Some(&repo.find_tree(parent)?),
+            &repo.find_tree(commit)?,
+            None,
+        )?
+        .paths;
+        for _ in 0..2 {
+            assert_eq!(
+                spill_paths_tree(&repo, commit, parent, &changes)?,
+                parent,
+                "the directory is back with all its files"
+            );
+            changes.reverse();
+        }
         Ok(())
     }
 
