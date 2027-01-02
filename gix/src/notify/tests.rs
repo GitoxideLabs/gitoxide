@@ -514,6 +514,7 @@ fn monitor() -> RepositoryMonitor {
         retired_worktrees: Vec::new(),
         worktree_transition: None,
         maintenance_failed: false,
+        directory_vanished: false,
         primary_missing: false,
         undiscovered_worktrees: BTreeMap::new(),
     }
@@ -3538,8 +3539,8 @@ fn worktree_replace_failure_invalidates_coverage_despite_latched_maintenance_fai
         );
         assert_eq!(
             monitor.maintenance,
-            Some(retry + monitor.options.retry_interval),
-            "native registration failure still backs off"
+            Some(retry + monitor.options.poll_interval),
+            "native registration failure still backs off, but not for long if a directory vanished"
         );
         assert!(
             monitor.worktree.watcher.is_none(),
@@ -4169,5 +4170,111 @@ fn shallow_verification_revisits_only_new_subtrees() -> TestResult {
         full.index_fingerprint(&index)?,
         "both ignored boundaries are retained"
     );
+    Ok(())
+}
+
+// Native recursive watches only register the checkout itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn directories_vanishing_in_linked_worktrees_are_retried_soon() -> TestResult {
+    use gix_parallel::{Mutable, OwnShared, lock};
+
+    let fixture = gix_testtools::scripted_fixture_writable("make_notify_worktrees.sh")?;
+    let root = fixture.path().canonicalize()?;
+    let directory = root.join("linked-a/vanishing");
+    std::fs::create_dir(&directory)?;
+    let open = || open(&root.join("main"));
+    let mut monitor = open()?.monitor(Options {
+        all_worktrees: true,
+        ..Options::default()
+    })?;
+    let now = Instant::now();
+    monitor.service(now, open);
+
+    // The waker runs after discovery, but before native registration.
+    let remove_on_replace = OwnShared::new(Mutable::new(None::<PathBuf>));
+    let mut watcher = plumbing::Watcher::new(plumbing::Options::default())?;
+    watcher.set_waker({
+        let remove_on_replace = remove_on_replace.clone();
+        move || {
+            if let Some(directory) = lock(&remove_on_replace).take() {
+                std::fs::remove_dir(directory).expect("the disposable directory can be removed before registration");
+            }
+        }
+    });
+    *lock(&remove_on_replace) = Some(directory.clone());
+    let other = monitor
+        .other_worktrees
+        .values_mut()
+        .find(|other| other.layout.worktree.as_deref() == directory.parent())
+        .expect("the linked worktree is monitored");
+    other.worktree = Domain {
+        watcher: Some(watcher),
+        ..Domain::default()
+    };
+    other.coverage_lost(true, now);
+    let out = monitor.service(now, open);
+    assert_eq!(out.errors.len(), 1, "registration fails: {:?}", out.errors);
+    assert!(!directory.try_exists()?, "the waker removed the directory");
+    let retry = monitor
+        .other_worktrees
+        .values()
+        .filter_map(|other| other.maintenance)
+        .max();
+    assert_eq!(
+        retry,
+        Some(now + monitor.options.poll_interval),
+        "the next discovery won't find the directory, so there is no need to wait longer"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn permission_changes_update_retained_directories() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture()?;
+    let root = fixture.path().canonicalize()?;
+    let set_modes = |modes: [u32; 3]| -> std::io::Result<()> {
+        for (name, mode) in ["opened", "closed", "unchanged"].into_iter().zip(modes) {
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    };
+    for name in ["opened", "closed", "unchanged"] {
+        std::fs::create_dir_all(root.join(name).join("deep"))?;
+    }
+    set_modes([0o000, 0o755, 0o000])?;
+    if std::fs::read_dir(root.join("opened")).is_ok() {
+        return Ok(()); // Privileged users can list mode-000 directories.
+    }
+    let repo = open(&root)?;
+    let index = repo.index_or_empty()?;
+    let index = inventory::Index::new(&index, repo.config.fs_capabilities(None)?.ignore_case);
+    let mut inventory = inventory::worktree_directories(&repo, &index)?;
+
+    set_modes([0o755, 0o000, 0o000])?;
+    let changed = HashSet::from(["opened", "closed"].map(|name| root.join(name)));
+    let reused = inventory::worktree_directories_reusing(&repo, &index, Some(&inventory), &changed)?;
+    inventory.refresh_shallow(&repo, &index, &changed)?;
+    // Changed ignore rules derive the watches from the retained directories again.
+    inventory.recheck(&repo, &index)?;
+    let expected: std::collections::BTreeMap<_, _> = ["", "opened", "opened/deep"]
+        .into_iter()
+        .map(|path| (root.join(path), false))
+        .collect();
+    for (name, inventory) in [
+        ("fresh", inventory::worktree_directories(&repo, &index)?),
+        ("reused", reused),
+        ("refreshed", inventory),
+    ] {
+        assert_eq!(
+            inventory.watches_for_backend(false),
+            expected,
+            "the {name} inventory watches only directories that can be searched"
+        );
+    }
+    set_modes([0o755; 3])?;
     Ok(())
 }

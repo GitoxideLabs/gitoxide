@@ -276,6 +276,9 @@ pub enum WorktreeCoverage {
     /// A watched directory's own metadata changes need no refresh when child events are reported separately.
     /// Each covered checkout retains tracked names, Git's exclude stack, and index-backed ignore blobs
     /// so ordinary file events can be filtered without opening a repository.
+    ///
+    /// Without native recursive watches, directories without permission to search them are left out until
+    /// their permissions change.
     #[default]
     ExcludeIgnoredFiles,
     /// Recursively observe the entire worktree, including ignored paths and nested repositories.
@@ -1116,6 +1119,8 @@ pub struct RepositoryMonitor {
     retired_worktrees: Vec<WorktreeChanges>,
     worktree_transition: Option<WorktreeChange>,
     maintenance_failed: bool,
+    /// The next failure is a directory that vanished between discovery and registration.
+    directory_vanished: bool,
     primary_missing: bool,
     undiscovered_worktrees: BTreeMap<PathBuf, Instant>,
 }
@@ -1214,6 +1219,7 @@ impl Repository {
             retired_worktrees: Vec::new(),
             worktree_transition: None,
             maintenance_failed: false,
+            directory_vanished: false,
             primary_missing: false,
             undiscovered_worktrees: BTreeMap::new(),
         })
@@ -1628,6 +1634,7 @@ impl RepositoryMonitor {
         self.rescan_retained(now);
         self.external_files.rescan(now, &mut self.pending_statistics);
         self.coverage_lost(false, now);
+        self.maintenance = Some(now);
     }
 
     /// Process bounded native batches, maintain watches when due, and publish invalidations.
@@ -1664,7 +1671,13 @@ impl RepositoryMonitor {
         for other in self.other_worktrees.values_mut() {
             other.poll(now, &mut out);
             if other.maintenance.is_some_and(|deadline| deadline <= now) {
-                self.maintenance = Some(now);
+                if self.maintenance_failed && other.directory_inventory.is_none() {
+                    // This checkout's failed attempt can be what cost the child its coverage. Maintaining
+                    // the child would repeat it, so both wait for the retry.
+                    other.maintenance = self.maintenance;
+                } else {
+                    self.maintenance = Some(now);
+                }
             }
         }
         if self.maintenance.is_some_and(|deadline| deadline <= now) {
@@ -1699,9 +1712,8 @@ impl RepositoryMonitor {
             self.started = true;
             if let Err(err) = result {
                 out.errors.push(err);
-                self.maintenance_failed(now);
                 // Coordinator failure can leave child verification overdue; retain bounded retries.
-                let retry = now + self.options.retry_interval;
+                let retry = self.maintenance_failed(now);
                 for other in self.other_worktrees.values_mut() {
                     if other.maintenance.is_some_and(|deadline| deadline <= now) {
                         other.maintenance = Some(retry);
@@ -1824,7 +1836,8 @@ impl RepositoryMonitor {
 
 // Invalidate cached state and schedule recovery after watch or maintenance failures.
 impl RepositoryMonitor {
-    fn maintenance_failed(&mut self, now: Instant) {
+    /// Return the deadline of the next attempt.
+    fn maintenance_failed(&mut self, now: Instant) -> Instant {
         if !self.maintenance_failed {
             self.pending_metadata.invalidate_all(now, &self.options);
             if self.worktree_enabled() {
@@ -1832,7 +1845,13 @@ impl RepositoryMonitor {
             }
             self.maintenance_failed = true;
         }
-        self.maintenance = Some(now + self.options.retry_interval);
+        // The next discovery won't find a vanished directory, so this isn't a lasting failure.
+        let delay = if std::mem::take(&mut self.directory_vanished) {
+            self.options.poll_interval.min(self.options.retry_interval)
+        } else {
+            self.options.retry_interval
+        };
+        *self.maintenance.insert(now + delay)
     }
 
     fn maintenance_recovered(&mut self, now: Instant) {
@@ -1864,7 +1883,11 @@ impl RepositoryMonitor {
                 self.pending_worktree.invalidate_all();
             }
         }
-        self.maintenance = Some(now);
+        // A failed registration rebuilds the shared pool, which interrupts every subscriber. Keep
+        // the retry deadline of those that failed, or their attempts would trigger each other.
+        if !self.maintenance_failed {
+            self.maintenance = Some(now);
+        }
     }
 }
 
@@ -2243,9 +2266,10 @@ impl RepositoryMonitor {
         }
         domain
             .replace(watches, self.options.watch_pool.as_ref(), statistics)
-            .inspect_err(|_| {
+            .inspect_err(|err| {
                 // Registration failure loses native coverage even during an existing maintenance failure.
                 self.coverage_lost(worktree, now);
+                self.directory_vanished = err.is_not_found();
             })
     }
 

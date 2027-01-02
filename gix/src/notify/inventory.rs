@@ -245,6 +245,8 @@ pub(super) struct Directories {
     ignored: std::collections::BTreeSet<crate::bstr::BString>,
     excluded: HashSet<PathBuf>,
     pub(super) disk_repositories: HashSet<PathBuf>,
+    /// Members of `paths` that explicit directory watches leave out until their parent reports a change.
+    unsearchable: HashSet<PathBuf>,
     #[cfg(test)]
     pub read_dir_calls: u32,
     recursive: HashSet<PathBuf>,
@@ -308,6 +310,37 @@ impl gix_dir::walk::Delegate for Directories {
             return false;
         }
         recurse
+    }
+
+    /// Remember directories without permission to search them. Status can't access anything in them either.
+    ///
+    /// Other directories that can't be listed fail once they are watched, as status still sees their tracked files.
+    fn visit_error(
+        &mut self,
+        path: &Path,
+        operation: gix_dir::walk::Operation<'_>,
+        error: gix_error::Error,
+    ) -> Result<()> {
+        use gix_dir::walk::Operation;
+        let directory = match operation {
+            Operation::ReadDirectory { .. } => Some(path),
+            Operation::ClassifyEntry { .. } => path.parent(),
+            _ => None,
+        };
+        // Looking up `.` needs permission to search the directory, but not to list it.
+        if let Some(directory) = directory
+            && directory
+                .join(".")
+                .symlink_metadata()
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            self.unsearchable.insert(directory.to_owned());
+            return Ok(());
+        }
+        match operation {
+            Operation::ReadDirectory { .. } => Ok(()),
+            _ => Err(error),
+        }
     }
 }
 
@@ -375,6 +408,7 @@ pub(super) fn worktree_directories_reusing(
         ignored: Default::default(),
         excluded: Default::default(),
         disk_repositories: previous.map_or_else(HashSet::new, |previous| previous.disk_repositories.clone()),
+        unsearchable: previous.map_or_else(HashSet::new, |previous| previous.unsearchable.clone()),
         #[cfg(test)]
         read_dir_calls: 0,
         recursive: previous
@@ -392,6 +426,9 @@ pub(super) fn worktree_directories_reusing(
         .retain(|path, _| !changed.iter().any(|changed| path.starts_with(changed)));
     directories
         .disk_repositories
+        .retain(|path| !changed.iter().any(|changed| path.starts_with(changed)));
+    directories
+        .unsearchable
         .retain(|path| !changed.iter().any(|changed| path.starts_with(changed)));
     let result = gix_dir::walk(
         root,
@@ -449,6 +486,8 @@ impl Directories {
         self.paths.extend(update.paths);
         self.disk_repositories.retain(|path| !affected(path));
         self.disk_repositories.extend(update.disk_repositories);
+        self.unsearchable.retain(|path| !affected(path));
+        self.unsearchable.extend(update.unsearchable);
         self.repositories.retain(|path| !affected(path));
         self.repositories.extend(update.repositories);
         self.excluded.retain(|path| !affected(path));
@@ -475,6 +514,7 @@ impl Directories {
         }
         self.paths
             .keys()
+            .filter(|path| !self.unsearchable.contains(*path))
             .filter(|path| {
                 self.watches.contains_key(*path)
                     || path
