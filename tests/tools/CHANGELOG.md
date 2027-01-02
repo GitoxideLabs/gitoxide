@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.24.0 (2027-01-02)
+
+### Chore
+
+- <csr-id-8d00811dca1b39bb528e1c1299ed3692c701920d/> prepare changelog prior to release
 
 ### Documentation
 
@@ -58,9 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 21 commits contributed to the release over the course of 39 calendar days.
+- 22 commits contributed to the release over the course of 39 calendar days.
 - 40 days passed between releases.
-- 4 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 5 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
 
 ### Commit Details
@@ -70,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Prepare changelog prior to release ([`8d00811`](https://github.com/GitoxideLabs/gitoxide/commit/8d00811dca1b39bb528e1c1299ed3692c701920d))
   - Merge pull request #3275 from GitoxideLabs/december-report ([`fae9f37`](https://github.com/GitoxideLabs/gitoxide/commit/fae9f37c9499e482de515e5e244d1bcbaff57301))
   - Release gix-error v0.5.4, gix-macros v0.2.3, gix-date v0.20.0, gix-actor v0.46.0, gix-trace v0.3.3, gix-utils v0.6.0, gix-validate v0.13.3, gix-path v0.15.0, gix-quote v0.11.0, gix-command v0.13.0, gix-hash v0.30.0, gix-hashtable v0.20.0, gix-parallel v0.51.0, gix-fs v1.1.0, gix-tempfile v27.1.0, gix-object v0.68.0, gix-glob v0.31.0, gix-attributes v0.39.0, gix-zlib v0.5.0, gix-encoding v0.2.0, gix-packetline v0.24.3, gix-filter v0.38.0, gix-chunk v0.10.3, gix-commitgraph v0.44.0, gix-revwalk v0.40.0, gix-traverse v0.66.0, gix-worktree-stream v0.41.0, gix-archive v0.41.0, gix-lock v27.1.0, gix-index v0.60.0, gix-config-value v0.22.0, gix-pathspec v0.24.0, gix-ref v0.71.0, gix-sec v0.18.0, gix-discover v0.59.0, gix-ignore v0.26.0, gix-worktree v0.61.0, gix-imara-diff v0.3.5, gix-diff v0.72.0, gix-revision v0.54.0, gix-blame v0.22.0, gix-config v0.64.0, gix-prompt v0.20.0, gix-url v0.42.0, gix-credentials v0.44.0, gix-dir v0.34.0, gix-fsck v0.29.0, gix-notify v0.2.0, gix-fsmonitor v0.2.0, gix-mailmap v0.37.0, gix-merge v0.25.0, gix-negotiate v0.40.0, gix-note v0.5.0, gix-pack v0.79.0, gix-odb v0.89.0, gix-refspec v0.49.0, gix-shallow v0.17.0, gix-reqwest v0.1.0, gix-transport v0.64.0, gix-protocol v0.70.0, gix-status v0.39.0, gix-submodule v0.38.0, gix-worktree-state v0.39.0, gix v0.92.0, gitoxide-core v0.66.0, gix-tix v0.8.0, gitoxide v0.63.0, safety bump 53 crates ([`f0f84c5`](https://github.com/GitoxideLabs/gitoxide/commit/f0f84c544e12ec22574c86e959ca62af586acf75))
   - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
