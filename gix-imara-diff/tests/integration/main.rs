@@ -1012,6 +1012,23 @@ fn assert_histogram_hunks_match_git(root: &Path, case: &str) -> gix_testtools::T
     Ok(())
 }
 
+#[test]
+fn str_lines_keep_terminators_and_multi_byte_characters() -> gix_testtools::TestResult {
+    let lines: Vec<_> = gix_imara_diff::sources::lines(
+        "grün\r
+
+漢字\u{2028}
+last",
+    )
+    .collect();
+    assert_eq!(
+        lines,
+        ["grün\r\n", "\n", "漢字\u{2028}\n", "last"],
+        "only `\\n` ends a line, and it is part of it"
+    );
+    Ok(())
+}
+
 fn git_hunk_range(range: &str) -> gix_testtools::TestResult<std::ops::Range<u32>> {
     let range = &range[1..]; // Strip the '-' or '+' sign.
     let (start, len) = range.split_once(',').unwrap_or((range, "1"));
