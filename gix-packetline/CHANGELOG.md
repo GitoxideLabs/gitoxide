@@ -5,13 +5,86 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.24.3 (2027-01-02)
+
+### Bug Fixes
+
+- <csr-id-66de7386cd5f6cc2fbf1a31b4b8d314e66104eb0/> remove unsafe code from async sideband reads
+  Async `WithSidebands` kept a boxed `read_line()` future across polls and
+  used a raw pointer to recover the reader. That design required a manual
+  `Send` implementation and had already needed an aliasing fix.
+  
+  Keep a mutable reference to the reader and resume packet-line reads
+  using the number of bytes already buffered. `WithSidebands` now
+  implements `Send` automatically when its fields do. With the last
+  unsafe code removed, forbid it throughout the crate.
+  
+  Integration tests verify that reads resume across `Poll::Pending` for
+  both packet prefixes and payloads, handle progress and error sidebands,
+  and stop at the flush delimiter. They also check that `WithSidebands`
+  is `Send` through the public API.
+- <csr-id-0b3a2bb7c723989342ec902b8848860b1c4d11f3/> avoid aliasing violations in async `WithSidebands::poll_fill_buf()`
+  `poll_fill_buf()` parks the parent `&mut StreamingPeekableIter` as a raw pointer
+  while the boxed `read_line()` future borrows it, and recovers the reference once
+  the future is done. Miri rejects this under both Stacked Borrows and Tree Borrows
+  as soon as a single line is read through `WithSidebands`:
+  
+  * the raw pointer was created from `parent`, but `read_line()` was then called on
+    `parent` itself, which invalidates the pointer under Stacked Borrows.
+  * the parent was recovered with `&mut *parent` while the `read_line` future was
+    still stored in `this.state`, and while `line`, which borrows the parent's buffer,
+    was still used afterwards to decode the band and to call the progress handler.
+  
+  Now the future borrows *through* the raw pointer, the line is reduced to plain
+  offsets by `next_action()` first, and the future is dropped before the parent
+  reference is recovered, so only one of them is ever live.
+  
+  As the state is `Idle { parent: None }` for the moment in which the future is
+  dropped, `Drop` no longer expects the parent to be present, which would turn a
+  panic while dropping the future into an abort.
+  
+  The new test drives `WithSidebands` with `block_on()` as Miri cannot run the
+  reactor behind `async_std::test`. Without the fix, it fails with:
+  
+      cargo +nightly miri test -p gix-packetline --features async-io --test async-packetline with_block_on
+      MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test -p gix-packetline --features async-io --test async-packetline with_block_on
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 10 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 2 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3402 from sh4dowfix/safe-async-sidebands ([`48bb095`](https://github.com/GitoxideLabs/gitoxide/commit/48bb0953501e34977ababfb2400d8e79fd35eb72))
+  - Review ([`d91fce5`](https://github.com/GitoxideLabs/gitoxide/commit/d91fce53b0d56daf872274ea78ff079fbf21770b))
+  - Remove unsafe code from async sideband reads ([`66de738`](https://github.com/GitoxideLabs/gitoxide/commit/66de7386cd5f6cc2fbf1a31b4b8d314e66104eb0))
+  - Merge pull request #3292 from cogito233/fix/packetline-sidebands-aliasing ([`50cab10`](https://github.com/GitoxideLabs/gitoxide/commit/50cab109b8bf6a8ecf369a14d58a5098e71237ca))
+  - Review ([`f8a8876`](https://github.com/GitoxideLabs/gitoxide/commit/f8a8876747961724ef7dd13137ca38fb664d0588))
+  - Avoid aliasing violations in async `WithSidebands::poll_fill_buf()` ([`0b3a2bb`](https://github.com/GitoxideLabs/gitoxide/commit/0b3a2bb7c723989342ec902b8848860b1c4d11f3))
+  - Keep `faster-hex` at 2.0 in `gix-packetline` ([`88fd966`](https://github.com/GitoxideLabs/gitoxide/commit/88fd966453931dd4d20e55d8a0c1ab3a121b58d4))
+  - Upgrade `faster-hex` to 2.1 in `gix-hash` and `gix-packetline` ([`b169b8f`](https://github.com/GitoxideLabs/gitoxide/commit/b169b8fcee47a7cccad8d0d5cdfa0e0549f6d16c))
+  - Merge pull request #3240 from GitoxideLabs/validate-pack-offsets-on-lookup ([`5f8e26f`](https://github.com/GitoxideLabs/gitoxide/commit/5f8e26f31a49b393e4357eb5109bf8d2ac196d8a))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.24.2 (2026-11-22)
 
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 8 commits contributed to the release.
+- 9 commits contributed to the release.
 - 31 days passed between releases.
 - 0 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -23,6 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3221 from zhangsoledad/zhangsoledad/upgrade-faster-hex-2 ([`8690294`](https://github.com/GitoxideLabs/gitoxide/commit/8690294297e0b954e64bb31712838f2be650e84f))
   - Upgrade `faster-hex` to 2.0 in `gix-hash` and `gix-packetline` ([`a7e7394`](https://github.com/GitoxideLabs/gitoxide/commit/a7e739482cd6fe357ca8ebdbf82da5f1945e3e38))

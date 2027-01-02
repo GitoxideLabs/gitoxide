@@ -5,13 +5,205 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.31.0 (2027-01-02)
+
+### Bug Fixes
+
+- <csr-id-281697f9a3371d1461571b71a53fa17c6ccd44a9/> preserve whitespace-only patterns
+  <!-- agent -->
+  The glob parser discarded a tab-only ignore pattern because it treated
+  all ASCII whitespace as empty. Git keeps the tabs: for example, a file
+  containing two tabs followed by spaces ignores a path named by just the
+  two tabs. A line containing only spaces still produces no pattern.
+  
+  Reject only empty glob text after handling negation, and leave trailing
+  space and line-ending rules to the ignore-file parser.
+
+### Performance
+
+- <csr-id-cb47976c2093fd58bb82567c07d1ffba80d0b7ca/> avoid rescanning suffixes during globstar matching
+  <!-- agent -->
+  Codex review found that a recursive retry could scan the same literal
+  pattern suffix at every candidate path component. All recursive
+  pattern slices share an end, so cache the literal suffix length for
+  the whole match. Skip the search for the last slash when the
+  remaining pattern is only a globstar and can consume every slash.
+  
+  Seven paired arm64 release runs measured 27.9 to 1.10 µs for a
+  recursive suffix rejection and 42.8 to 9.0 ns for a trailing globstar
+  on 4 KiB of text without slashes. Results matched and peak RSS stayed
+  near 2 MiB. The common matching samples added about 1–2 ns, and the
+  eight-globstar rejection added about 6 ns while remaining much faster
+  than the original implementation.
+- <csr-id-c1c574c2c8d677baa5665bc154a74ab7b3c3984f/> avoid exponential backtracking of `**/` and shortcut common patterns
+  A pattern like `**/a/**/a/**/a/b` that matches a path up to its last
+  component took about 1.6 times longer for each additional `**/`. After
+  failing to let `**/` match no directory, it skipped directories one by one
+  to try again, even if the first attempt had already found that the rest of
+  the pattern can't match anywhere in the remaining text. Each of these
+  attempts did the same for the next `**/`. Git's `wildmatch()` has the same
+  problem, and the recursion limit doesn't prevent it as such patterns stay
+  well below it. A single ignore pattern of 180 bytes could thus take more
+  than a second per path.
+  
+  Now `AbortAll` and `RecursionLimitReached` end the match right away. The
+  table shows the time to match `**/a/`, repeated as often as given and
+  followed by `x`, against a path with two more directories named `a` and the
+  file `y`.
+  
+  | `**/a/` | Before | Git's `wildmatch.c` | After |
+  |---:|---:|---:|---:|
+  | 12 | 15 µs | 16 µs | 0.1 µs |
+  | 20 | 704 µs | 621 µs | 0.2 µs |
+  | 28 | 33 ms | 34 ms | 0.3 µs |
+  | 36 | 1.54 s | 1.37 s | 1.0 µs |
+  
+  ### Character classes are parsed like in Git
+  
+  Stopping early is only correct if `AbortAll` means that the pattern can't
+  match any later part of the text either. Two kinds of bracket expressions
+  broke that promise, as the way they were parsed depended on the text or on
+  their position in the pattern. They did not match like in Git either,
+  which they do now.
+  
+  * Without a closing `:]`, `[:` doesn't start a class and its characters
+    are ordinary members of the set. Going back to parse them as such lost
+    track of the position in the pattern. `[ab[:]` didn't match `a`,
+    `[[:alpha:][:digit]` didn't match `d`, and `[ab[:]]` matched `a`.
+  * An escaped character can always start a range. It didn't if it was
+    equal to the text, so `[\a-[:alpha:]]` matched `a` instead of `a]`.
+  
+  ### Shortcuts
+  
+  Most patterns with wildcards are a literal with `*` in front of, behind
+  or in the middle of it, possibly after `**/`. These need less work now.
+  
+  * `**/` followed by a pattern without slash, like `**/*.rs` or `**/name`,
+    can only match the last path component, which is tried right away
+    instead of after each directory.
+  * `*` followed by nothing but literal characters, as in `a/*.rs`, compares
+    them to the end of the text instead of searching for where they could
+    start. A side effect is that a pattern with exactly 64 `*` and a literal
+    end doesn't run into the recursion limit anymore.
+  * `Pattern::matches()` compares the suffix of patterns like `*.rs` before
+    it looks for slashes. For patterns like `target/*` it compared the
+    literal prefix already, and no longer lets `wildmatch()` do that again.
+  
+  The extra tests aren't free: `*.py[cod]` and `**/node_modules/**`
+  matches take a few nanoseconds longer, and the pattern with 13 `*` in
+  `t3070-wildmatch.sh` took 81 ns instead of 69 ns in one run.
+  
+  ### Benchmarks
+  
+  `cargo bench -p gix-glob` on an Apple M4 Pro. The last two rows don't
+  match a path with 48 and 12 directories respectively.
+  
+  | Benchmark | Pattern | Before | After |
+  |---|---|---:|---:|
+  | literal shortcut | `target` | 5.0 ns | 5.0 ns |
+  | single star | `foo*bar` | 19.8 ns | 15.5 ns |
+  | globstar match | `src/**/*.rs` | 38.7 ns | 19.9 ns |
+  | suffix non-match | `*.rs` | 6.8 ns | 4.8 ns |
+  | prefix non-match | `target/*` | 16.9 ns | 9.6 ns |
+  | globstar suffix non-match | `**/*.rs` | 45.7 ns | 16.3 ns |
+  | globstar pathological non-match | `***/**/****/***/onfig` | 2114 ns | 32 ns |
+  | many globstars non-match | `**/a/` eight times, then `b` | 3541 ns | 64 ns |
+  
+  With this repository's root `.gitignore` loaded, asking `gix-ignore` for
+  the winning rule for each of 4,466 tracked paths and parent directories
+  took 0.39 ms before and 0.22 ms after (median of 12 paired runs, parsing
+  and filesystem access excluded).
+  
+  ### Validation
+  
+  Git decides what the new rows in `make_baseline.sh` have to match, and
+  the archive of that fixture was regenerated with Git 2.56.1.
+  
+  Beyond the tests, a throwaway harness compared `wildmatch()` to its
+  previous version with only the parsing of bracket expressions changed,
+  and to Git's `wildmatch.c`. It did so for 2.4 billion combinations of
+  pattern and text in all four modes: all patterns of up to seven bytes
+  over small alphabets, and random ones with escapes, classes and arbitrary
+  bytes. `Pattern::matches()` and `Pattern::matches_repo_relative_path()`
+  were compared to their previous versions as well.
+  
+  * Apart from the bracket expressions above and the recursion limit, no
+    result changed.
+  * The tested non-NUL inputs matched Git's case-sensitive results. The
+    case-insensitive matcher keeps existing differences for escapes and
+    bracket expressions, including reversed ranges: `[z-a]` matches `q`
+    here but not in Git.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-7e8e3dec6a8b706c4f235470309d39a9d5df0ddb/> honor Git's case folding for brackets and escapes
+  A strange fix that actually introduces the buggy Git behaviour when
+  it comes to ignore case and character classes. However, let's just
+  go with it for now for compatibilities sake - it seems nobody ever
+  cared about it enough to fix it anyway, and... I want the bots to stop.
+  
+  <!-- agent -->
+  Case-insensitive ignore and attribute lookups could disagree with Git
+  because `wildmatch` lowercased the entire pattern. For example, with
+  `core.ignorecase=true`, `[d-b]` wrongly matched `c`, `[B-y]` missed `[`,
+  and `pre\Q` wrongly matched `preQ`.
+  
+  Git's `wildmatch.c` at `566b6997dd` folds input bytes and unescaped
+  literals. It reads bracket members, escapes, and ordered range bounds
+  as written, then tries the uppercase form of an ASCII letter within
+  the same bounds. Fold ordinary literals at comparison sites, including
+  the scan after `*`, so other pattern bytes retain their spelling.
+  
+  `gix config` offers case-insensitive section and subsection filters.
+  Give it the previous matching mode so uppercase bracket members and
+  mixed ranges such as `[A-_]` keep matching, while a malformed class
+  name such as `[:ALPHA:]` stays invalid.
+  
+  Apple Git 2.54.0 (Apple Git-157) exposed eight mismatches in the
+  expanded `git check-ignore` fixture before the fix. The regression
+  passes after the fix, and `git ls-files` agrees with both case-folded
+  pathspec cases previously marked as divergences. Both fixture archives
+  are regenerated. The small-build CLI journey suite covers the
+  section and subsection filters. The `gix-glob`, `gix-ignore`,
+  `gix-attributes`, `gix-config`, and `gix-pathspec` tests pass.
+  
+  Source report and investigation: https://github.com/GitoxideLabs/gitoxide/pull/3336
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 9 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 4 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3337 from GitoxideLabs/glob-case-sensitive-bracket ([`820cd82`](https://github.com/GitoxideLabs/gitoxide/commit/820cd82794ad127ddfda379f2f1646a0648270c4))
+  - Honor Git's case folding for brackets and escapes ([`7e8e3de`](https://github.com/GitoxideLabs/gitoxide/commit/7e8e3dec6a8b706c4f235470309d39a9d5df0ddb))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Avoid rescanning suffixes during globstar matching ([`cb47976`](https://github.com/GitoxideLabs/gitoxide/commit/cb47976c2093fd58bb82567c07d1ffba80d0b7ca))
+  - Avoid exponential backtracking of `**/` and shortcut common patterns ([`c1c574c`](https://github.com/GitoxideLabs/gitoxide/commit/c1c574c2c8d677baa5665bc154a74ab7b3c3984f))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3237 from AbuYahya94/ignore-cr-at-eof ([`9ca9eb5`](https://github.com/GitoxideLabs/gitoxide/commit/9ca9eb57b56912aa3e6ba0dc1db0025952b82d8f))
+  - Preserve whitespace-only patterns ([`281697f`](https://github.com/GitoxideLabs/gitoxide/commit/281697f9a3371d1461571b71a53fa17c6ccd44a9))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.30.0 (2026-11-22)
 
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 13 commits contributed to the release.
+- 14 commits contributed to the release.
 - 31 days passed between releases.
 - 0 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -23,6 +215,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))

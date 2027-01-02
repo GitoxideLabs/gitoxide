@@ -5,6 +5,193 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.42.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-400f7814574639c27bb3485a1db7491c16900496/> give `expand_path` a single summary
+  `rustdoc` joins documentation from where a module is declared with
+  documentation in its own file, without a paragraph break. The page
+  therefore opened with two overlapping summaries. Combine them to say
+  what is expanded.
+
+### New Features
+
+- <csr-id-a846fef8fa2a175e4c11908053f867e37b6bce18/> add `Url::repository_basename()` for clone sources
+  <!-- agent -->
+  Deriving a name from the decoded path can turn an escaped separator
+  like `%2F` into a directory boundary. Borrow from `Url::original_path()`
+  instead, so callers retain percent escapes, queries, fragments and
+  non-UTF-8 bytes in local paths.
+  
+  Follow `git clone` when stripping a final `/.git` directory and the
+  basename’s `.git` suffix. Unlike Git, return `None` rather than falling
+  back to the host. Leave filesystem validation to the caller.
+- <csr-id-815abdc96db3f1bf53de8de3f1d31ca43ad6f8fe/> normalize and match URL-scoped config patterns like Git
+  <!-- agent -->
+  Credential sections follow Git's URL matching rules, not its transport
+  syntax. Comparing parsed transport URLs missed uppercase SSH schemes and
+  repository path prefixes, and let wildcards match part of a host label.
+  
+  Add `gix_url::matching` for pairwise comparison of raw URL config patterns.
+  Normalize scheme and host case, ports, and path escapes. Let a whole host
+  label be a wildcard and match path prefixes only at slash boundaries.
+  Use the matcher for credential sections while retaining the literal,
+  case-sensitive fallback for patterns Git cannot normalize.
+  
+  Compare the matching rules with `git config --get-urlmatch` and check
+  credential selection against `git credential fill`.
+
+### Bug Fixes
+
+- <csr-id-5452f91dfe54061f0a43508867a1ffb88f5094e7/> keep whitespace and undecodable escapes in SSH and Git URLs like Git
+  `git fetch-pack --diag-url` shows that Git keeps whitespace in the user name and the
+  path of SSH and Git URLs, and keeps percent escapes that it cannot decode as they are
+  written:
+  
+      $ git fetch-pack --diag-url 'ssh://host.xz/path with spaces'
+      Diag: url=ssh://host.xz/path with spaces
+      Diag: protocol=ssh
+      Diag: userandhost=host.xz
+      Diag: port=NONE
+      Diag: path=/path with spaces
+      $ git fetch-pack --diag-url 'ssh://user@host%00.xz/repo'
+      Diag: url=ssh://user@host%00.xz/repo
+      Diag: protocol=ssh
+      Diag: userandhost=user@host%00.xz
+      Diag: port=NONE
+      Diag: path=/repo
+  
+  `gix-url` rejected the first URL, and parsed the second into a host that contains a NUL
+  byte. The in-tree parser validates every URL as an RFC 3986 URL, although the checks for
+  whitespace and for malformed escapes were added for HTTP in `62c1407d` and `454b3300`,
+  where #2355 reports `http://has a space`. Git's own parser, `parse_connect_url()` in
+  `connect.c`, has no such rules for the other schemes, and `gix-url` 0.33.1, the last
+  release built on the `url` crate, agrees with Git on all of the URLs below.
+  
+  | input | Git | before | now |
+  |---|---|---|---|
+  | `ssh://us er@host.xz:22/repo` | user `us er` | error | user `us er` |
+  | `ssh://host.xz/a b`, `git://host.xz/a b` | path `/a b` | error | path `/a b` |
+  | `ssh://host.xz/100%`, `ssh://host.xz/%zz` | path as written | error | path as written |
+  | `ssh://user@host%zz:22/repo`, `git://host%/` | host as written | error | host as written |
+  | `ssh://user@host%00.xz/repo` | host `host%00.xz` | host with a NUL byte | host `host%00.xz` |
+  | `ssh://[fe80::1%eth0]/repo` | host `fe80::1%eth0` | error | host `fe80::1%eth0` |
+  
+  HTTP and HTTPS URLs are parsed as before, and a host still never contains whitespace.
+  
+  Percent escapes in the other URLs are now decoded the way `url_decode_internal()` in
+  Git's `url.c` does it: a well-formed `%XY` that does not name NUL becomes that byte, and
+  every other byte is kept as written.
+  
+  To find and check this, 8,311 generated URLs were parsed with `gix-url` 0.33.1, with the
+  parser before and after this change, and with `git fetch-pack --diag-url`, comparing
+  protocol, user, host, port and path the way `tests/url/baseline.rs` does. For the URL
+  forms this change is about, Git 2.43.0, 2.53.0 and 2.54.0 give the same answers. Of the
+  URLs Git accepts, 118 agreed with Git in 0.33.1 but not before this change; 117 of them
+  do now, and no URL that agreed before disagrees now. The one left is `git:///`, which has
+  no host and stays rejected on purpose.
+- <csr-id-a3297c40bb3f896fb9f9634c5876d4f8775294d1/> find bracketed hosts in SCP-like targets anywhere like Git
+  `git fetch-pack --diag-url 'user:name@[::1]:repo'` reports `userandhost=user:name@::1`
+  and `path=repo`. In Git, `host_end()` in `connect.c` takes the first `@[` anywhere as
+  the start of a bracketed host and looks for the separator after its closing bracket.
+  `gix-url` only looked for `@[` before the first colon, so a `:` in the user name ended
+  the host: it parsed the host as `user` and the path as `name@[::1]:repo`, which would
+  connect to a host called `user`.
+  
+  | input | Git | before | now |
+  |---|---|---|---|
+  | `user:name@[::1]:repo` | user `user:name`, host `::1`, path `repo` | host `user` | as Git |
+  | `x@y:z@[::1]:repo` | user `x@y:z`, host `::1` | user `x`, host `y` | as Git |
+  | `[::1]:a@[::2]:repo` | user `[::1]:a`, host `::2` | host `::1` | as Git |
+  | `foo:bar@[baz]` | "no path specified" | host `foo`, path `bar@[baz]` | "does not specify a path" |
+  | `a:b/c@[::1]:repo` | user `a:b/c`, host `::1` | local path | as Git |
+  
+  The last row needed a second adjustment. `url_is_local_not_ssh()` treats an input as a
+  path only when a slash comes before the *first* colon, so that check no longer looks at
+  the colon behind the bracket. `a/b:user@[::1]:repo`, `./a:b@[::1]:repo` and
+  `./user@[::1]` are still paths, as before.
+  
+  8,311 generated URLs were compared with `git fetch-pack --diag-url` on Git 2.43.0, 2.53.0
+  and 2.54.0, which agree on all of the affected URL forms. 47 URLs moved to Git's answer
+  and none moved away. Three more, such as `user:name@[v1.x]:` without a path behind the
+  separator, now fail with the same "does not specify a path" error as `user@[::1]:`.
+- <csr-id-dcfc17e6def525f0ceae9cfdf25f1d7e77ecf5ac/> keep the case of non-HTTP IPv6 hosts like Git
+  IPv6 literal hosts bypassed normalize_git_hostname(), so bracketed and
+  unbracketed non-HTTP IPv6 hosts were still lowercased while the rest of
+  the parser keeps the host case as written. Normalize IPv6 literals to
+  lowercase only for HTTP/HTTPS and keep the spelling Git hands to ssh
+  verbatim otherwise; validation, brackets, zone identifiers and port
+  splitting are unchanged.
+- <csr-id-d31addbd5698a9dc348791abb3e8162fcf2828a7/> keep the host case of non-HTTP URLs like Git
+  Git hands the host of non-HTTP URLs to transports like ssh verbatim,
+  but gix-url lowercased DNS-like hosts there. Keep the parsed host
+  exactly as written (still percent-decoded) so what gix passes onward
+  matches what Git passes to ssh. HTTP and HTTPS keep lowercasing
+  DNS-like hostnames, as Git and browsers do.
+- <csr-id-43dbc2f4af05d0abfb9df8a368f8f970a0004892/> parse scp-like URLs with a user and a bracketed IPv6 host
+  `find_scheme` only skipped IPv6 brackets when the input started with `[`,
+  so `user@[::1]:path` found the first colon inside the address and the parse
+  failed. Look for the host/path separator colon after the closing `]`
+  whenever a `[` precedes the first colon. This matches how Git parses such
+  URLs: `git fetch-pack --diag-url 'user@[::1]:repo'` reports host `::1` and
+  path `repo`.
+  
+  Add `user@[::1]` to the differential baseline and correct the existing
+  `ipv6_address_scp_like_with_user` test, which asserted the previous
+  (incorrect) rejection.
+- <csr-id-bf632aed6a9f0d6ab86e3e9ca37a838ae82b2407/> preserve explicit empty URL usernames
+  <!-- agent -->
+  Git's credential URL parser distinguishes an explicit empty username in
+  `https://@example.com` from the absence of userinfo. `gix-url` can already
+  store and serialize both forms, but parsing discarded an empty username
+  without a password. Keep the presence of userinfo when parsing so both
+  forms round-trip and consumers can choose their own precedence rules.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 25 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 9 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3422 from EliahKagan/claude/undoubled-module-docs ([`47eca4e`](https://github.com/GitoxideLabs/gitoxide/commit/47eca4ec75fb346c06549b38ba644ff312f7c5ea))
+  - Give `expand_path` a single summary ([`400f781`](https://github.com/GitoxideLabs/gitoxide/commit/400f7814574639c27bb3485a1db7491c16900496))
+  - Merge pull request #3372 from GitoxideLabs/fix-clone-url ([`fd9fe32`](https://github.com/GitoxideLabs/gitoxide/commit/fd9fe324f644ce33da1c319619432069efba6100))
+  - Add `Url::repository_basename()` for clone sources ([`a846fef`](https://github.com/GitoxideLabs/gitoxide/commit/a846fef8fa2a175e4c11908053f867e37b6bce18))
+  - Merge pull request #3341 from Meloneat/fix-gix-url-scp-bracket-host-anywhere ([`9966038`](https://github.com/GitoxideLabs/gitoxide/commit/99660380682000a893a75c6070faf42f3afe4b0b))
+  - Merge pull request #3342 from Meloneat/fix-gix-url-non-http-leniency ([`3583cbb`](https://github.com/GitoxideLabs/gitoxide/commit/3583cbbbab999adb856e9fb2ec7b154c4bf29b6a))
+  - Review ([`bf68f12`](https://github.com/GitoxideLabs/gitoxide/commit/bf68f12ace91a08b39beb05e4657d0d543741b29))
+  - Review ([`901980f`](https://github.com/GitoxideLabs/gitoxide/commit/901980f8a7f152793725b7a4287b0002801a9bf0))
+  - Keep whitespace and undecodable escapes in SSH and Git URLs like Git ([`5452f91`](https://github.com/GitoxideLabs/gitoxide/commit/5452f91dfe54061f0a43508867a1ffb88f5094e7))
+  - Find bracketed hosts in SCP-like targets anywhere like Git ([`a3297c4`](https://github.com/GitoxideLabs/gitoxide/commit/a3297c40bb3f896fb9f9634c5876d4f8775294d1))
+  - Merge pull request #3288 from GitoxideLabs/url-matching ([`3bf152f`](https://github.com/GitoxideLabs/gitoxide/commit/3bf152f1519be2cb33df22902cbfdaf1963f22ea))
+  - Normalize and match URL-scoped config patterns like Git ([`815abdc`](https://github.com/GitoxideLabs/gitoxide/commit/815abdc96db3f1bf53de8de3f1d31ca43ad6f8fe))
+  - Merge pull request #3285 from pengzh1/fix/gix-url-preserve-host-case ([`7a76d99`](https://github.com/GitoxideLabs/gitoxide/commit/7a76d99d4ec8806940a21d3e44502e012be7b1f1))
+  - Review ([`59c18c0`](https://github.com/GitoxideLabs/gitoxide/commit/59c18c0bb72cba1d9edb795e7f2f64939da01952))
+  - Keep the case of non-HTTP IPv6 hosts like Git ([`dcfc17e`](https://github.com/GitoxideLabs/gitoxide/commit/dcfc17e6def525f0ceae9cfdf25f1d7e77ecf5ac))
+  - Keep the host case of non-HTTP URLs like Git ([`d31addb`](https://github.com/GitoxideLabs/gitoxide/commit/d31addbd5698a9dc348791abb3e8162fcf2828a7))
+  - Merge pull request #3284 from Denimworld12/fix/scp-ipv6-user-host ([`d266fe5`](https://github.com/GitoxideLabs/gitoxide/commit/d266fe51f75a9c10faaed6a2ac12e53963a01354))
+  - Review ([`745d82f`](https://github.com/GitoxideLabs/gitoxide/commit/745d82fbd455e3ef3cff64a17606dde3168d334d))
+  - Parse scp-like URLs with a user and a bracketed IPv6 host ([`43dbc2f`](https://github.com/GitoxideLabs/gitoxide/commit/43dbc2f4af05d0abfb9df8a368f8f970a0004892))
+  - Merge pull request #3253 from pengzh1/fix/mailmap-keep-non-ascii-whitespace ([`9615ec5`](https://github.com/GitoxideLabs/gitoxide/commit/9615ec504d7295719961fd16918637f55c84e5a1))
+  - Preserve explicit empty URL usernames ([`bf632ae`](https://github.com/GitoxideLabs/gitoxide/commit/bf632aed6a9f0d6ab86e3e9ca37a838ae82b2407))
+  - Merge pull request #3235 from GitoxideLabs/fix-ssh-call ([`27ed3a4`](https://github.com/GitoxideLabs/gitoxide/commit/27ed3a4624a90a98842eec9417c5f6c7383c4baf))
+  - Merge pull request #3240 from GitoxideLabs/validate-pack-offsets-on-lookup ([`5f8e26f`](https://github.com/GitoxideLabs/gitoxide/commit/5f8e26f31a49b393e4357eb5109bf8d2ac196d8a))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.41.0 (2026-11-22)
 
 ### Changed (BREAKING)
@@ -48,7 +235,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 8 commits contributed to the release.
+- 9 commits contributed to the release.
 - 31 days passed between releases.
 - 1 commit was understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -60,6 +247,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3143 from GitoxideLabs/fast-ci ([`c4a28f8`](https://github.com/GitoxideLabs/gitoxide/commit/c4a28f8c9331603ee2e2928974ee587a23026c49))
   - Discover QA work from manifests and share it between local runs and CI ([`8bf25a2`](https://github.com/GitoxideLabs/gitoxide/commit/8bf25a232d00f71f73b964f39d509ac9ae976efe))

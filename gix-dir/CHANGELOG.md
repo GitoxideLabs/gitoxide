@@ -5,6 +5,283 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.34.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-c2f7c31094144ff90b8ec78320cf74fe262d6e69/> let status skip names without a lossless Git path
+  <!-- agent -->
+  A Windows directory entry may contain an unpaired UTF-16 surrogate. Git converts
+  it to U+FFFD during enumeration. Its add machinery then opens that spelling,
+  which can fail or address a different file. Keep the native path in a diagnostic
+  so consumers can display the failure without using a substitute for filesystem
+  access or matching.
+  
+  Offer the encoding failure to the walk delegate before appending a component
+  to the Git path. Status can continue with known entries. Strict and deletion
+  walks reject the path, and an incomplete subtree cannot collapse into a single
+  candidate.
+- <csr-id-03410a04b779aa00716062b9cc7695fd8040e573/> expose directory and entry access errors to walk delegates
+  <!-- agent -->
+  A counter alone cannot tell status users which subtree was unreadable. Provide
+  the native disk path, operation and error so a delegate can report the missing
+  information and retain readable siblings. Prevent summaries across incomplete
+  subtrees and keep deletion walks strict.
+  
+  A directory listing and a tracked-file comparison can both fail at the same path
+  for different reasons. Let the status iterator and CLI report each failure while
+  the unaffected changes remain available.
+- <csr-id-3acafa2d0a4f5e7048f2d87f2a32a6e70157e322/> allow read-only walks to follow Windows junctions
+  <!-- agent -->
+  Git for Windows lists entries beneath directory junctions during status.
+  Provide `walk_with_junctions()` so callers can opt into this behavior
+  for traversal roots and entries discovered while reading directories.
+  Keep paths relative to the worktree and treat junctions as links during
+  deletion walks.
+
+### Bug Fixes
+
+- <csr-id-c4b287530a128b94b339255402f780dcb16f70ba/> skip inferred walk roots that cross symlinks
+  A directory-only pathspec such as `link/` can infer a traversal
+  root at a symlink to a directory. The directory probe followed the
+  symlink and root validation then aborted the walk.
+  
+  Git 2.54.0 reports no cleanup candidates for `link/` or
+  `link/child/`. Its `read_directory()` in `dir.c` at `566b6997dd`
+  returns without traversing a symlink in the leading path. Return
+  an empty walk when validation finds one in an inferred root.
+  Explicit roots still report the original validation error.
+  
+  The regression compares cleanup with Git for both a symlink
+  inferred as the root and a symlink in its ancestry. It also
+  covers a read-only walk with a stale index directory and updates
+  the Windows junction tests for the two root selection modes.
+- <csr-id-bacb4d2a55ee9fdf9917337a6115c8bca3c2ad13/> ignored entries don't make a collapsed directory of empty ones untracked
+  A directory holding only ignored files and empty directories has no
+  untracked file, and `git status` doesn't show it. The untracked collapse
+  kept the `EmptyDirectory` property (#2490) only when every collapsed
+  entry was an empty directory, so an ignored file beside them made the
+  directory show as untracked: `d/` with `d/a.o` (ignored) and `d/empty/`,
+  or an Xcode workspace with an ignored `userdata/` beside `shared/empty/`.
+  Now only the untracked entries decide.
+  
+  Found by argus, a multi-repository status tool built on `gix`, which works
+  around it by asking for untracked files individually and collapsing them
+  itself, walking every file of large untracked directories.
+
+### Changed (BREAKING)
+
+- <csr-id-9c4db8b8ee615a9e97f7cd9e610df384b4dd20fc/> require absolute roots for deletion walks
+  <!-- agent -->
+  Resolve protected directories once per scan in `DeletionRoots` and share
+  them across pathspec matching, cleanup and traversal. Ordinary walks still
+  accept relative roots. Check the live working directory again before each
+  removal because it can change during the scan.
+- <csr-id-55061c10d9da14e467cc0d78be55390df334ac0e/> separate ignored directory inspection from emission
+  <!-- agent -->
+  A scoped status refresh selects worktree paths with a pathspec. A
+  positive pathspec could make the walker enter an ignored directory and
+  fail loading an unreadable `.gitignore`, even though full status prunes
+  that subtree.
+  
+  Choose the traversal policy before selecting paths. Ordinary walks
+  default to `IgnoredDirectories::Opaque`, so matching an ignored path
+  can report the directory as a leaf. `Inspect` allows targeted descent
+  and optional checks for contents. Apply the same decision to traversal
+  root ancestors and directories reached by iteration.
+  
+  Use `emit_ignored` to choose which observed entries to report. Deletion
+  walks use their deletion mode and ignored scope to decide which
+  subtrees to check before offering directory candidates.
+  
+  Callers that need ignored descendants opt in with `ignored_directories`.
+  `Inspect { check_empty }` replaces `skip_ignored_directory_checks`. Move
+  the recursion decision into the walker and remove `Status::can_recurse`.
+- <csr-id-a663a98e83dbc461d198d8037b9249ca959167f2/> make collapsed member emission a boolean
+  <!-- agent -->
+  A directory walk only needs to decide whether entries inside a collapsed
+  directory are visible. The delegate already receives the collapsed
+  directory status with each emitted child, so callers can decide whether
+  a status mismatch matters without a separate traversal mode.
+  
+  Use `false` (the default) in place of `None` and `true` in place of
+  `Some(All)`. To replace `Some(OnStatusMismatch)`, enable emission and
+  discard children whose status matches their collapsed directory status.
+  Other emission filters still apply.
+  
+  Make `gix dirwalk --emit-collapsed` a bare flag and keep the default
+  `gix status` behavior unchanged.
+
+### New Features (BREAKING)
+
+- <csr-id-b1a5c4b248b86459e73336ce6cfde0d96c31fb0a/> protect explicit paths from directory cleanup
+  <!-- agent -->
+  An alternate index inside a selected worktree directory looks untracked
+  to cleanup. Removing the entire directory can erase unrelated staging
+  and delete the lock needed to commit a discard that also restores files.
+  Removing a symlink used to reach the index can also make it inaccessible.
+  
+  Add `walk::Options::protected_paths` for resolved worktree-relative
+  files and directories. Prune exact matches and prevent their ancestors
+  from becoming collapsed or opaque deletion candidates. Compare paths
+  with the configured case folding and Unicode composition. Callers using
+  `Options` struct literals can supply `protected_paths: None` when they
+  have no additional paths to protect.
+  
+  Repository deletion walks protect the active index, its lock, and the
+  symlinks needed to reach them. Use the resolved worktree path when
+  matching these protections so a different spelling of a directory
+  still protects the index below it. Regression tests cover ignored
+  directories, symlink chains, and discard batches that combine removal
+  with restoration.
+- <csr-id-465fe65a0146704ca2641e4bb3758f9902c5b9e5/> opt into whole ignored directory cleanup
+  <!-- agent -->
+  Earlier versions of `gix clean -xdr` treated ignored directories as units.
+  The checked walk now inspects their descendants to honor cleanup
+  protections and reports nested repository candidates separately. On this
+  worktree that made the dry run much slower and expanded the output.
+  
+  Add `--whole-ignored-directories` to restore the fast behavior when the
+  caller explicitly accepts removing uninspected directory contents.
+  Require directory and repository removal to be enabled, a pathspec that
+  covers the whole subtree, and no tracked paths or known protected checkout
+  locations inside it. The ordinary cleanup policy stays the default.
+  
+  Expose the mode through the deletion walk and the `gix clean` command.
+  Compare the fully selected case with Git and exercise the pathspec,
+  index, linked-worktree, and current-directory boundaries.
+- <csr-id-b01a852080d64d81890e5908b4c90535c0bbe4a4/> allow skipping ignored directory content checks
+  This is a massive change which makes this a rubber-stamp.
+  The code is probably better-off, and differential checks still found it
+  working and as fast on the webkit repository.
+  
+  This was complex code and it still is, and probably codex will do a
+  better job with it.
+  
+  Some of the conditions are very complex and feel like heuristics, so
+  probably this won't be the last makeover.
+  
+  <!-- agent -->
+  Collapsed status needs to distinguish ignored trees with matching
+  entries from trees containing only empty directories. Check skipped
+  ignored directories in an early-exit mode of the regular walker so
+  pathspecs and nested repository boundaries apply consistently.
+  
+  Expose the opt-out through `gix_dir::walk::Options`,
+  `gix::dirwalk::Options` and `gix status --skip-ignored-directory-checks`.
+  The default checks contents for Git-compatible collapsed status.
+  Skipping the checks avoids opening opaque ignored directories, with
+  the tradeoff that empty ignored trees can appear in the output.
+  
+  The new field requires updating exhaustive `gix_dir::walk::Options`
+  literals. The tests compare collapsed output with Git, check directory
+  reads in the skip mode, and cover directories that disappear during a
+  content check.
+- <csr-id-ca26ba5e2be61976403995833fb7cc2434c26093/> let delegates own directory-walk cancellation
+  Definitely a simplification of interrupt handling, which should probably
+  be a closure in other places as well for more flexibility.
+  
+  <!-- agent -->
+  A delegate needs to cancel a walk even when entries are filtered or held
+  for directory collapse, when returning `ControlFlow::Break` from `emit()`
+  is not an option. Poll the same hook during traversal and emission, even
+  when the traversal root is the only entry.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-fcfd90bb1840a0ef0ce3c294f875436c88a57a3e/> keep directory summaries within pathspec and cleanup scope
+  This change was triggered by a contribution, but went way beyond that
+  and instead revised the entire `gix-dirwalk` and `gix-pathspec` implementation
+  for correctness and properly supporting real-world cases, sometimes even beyond
+  what Git can do (correctly).
+  
+  Despite its allowance, it's still an incremental update, which might indicate that
+  the foundation was strong enough to support the correctness updates behind the
+  (mostly unchanged) public API.
+  
+  The trailing `/` for directories is now correctly handled as well, previously
+  it was incorrectly completely ignored.
+  
+  <!-- agent -->
+  Hossam Radwan reported that a file glob such as `*.log` could make
+  Gitoxide report an entire untracked directory. That differs from Git
+  status and can let cleanup remove paths outside the user's selection.
+  See https://github.com/GitoxideLabs/gitoxide/pull/3287.
+  
+  Match ordinary directories with Git's slash-terminated spelling before
+  descent. A directory-only glob can authorize a summary of immediate
+  files. Check subdirectories independently, and require an individual
+  pathspec match for each file emitted when the directory cannot collapse.
+  Scope implicit inclusion from empty, nil, and exclusion-only pathspecs
+  to the working directory when requested. An explicit operand, including
+  `:`, enables directory cleanup during traversal.
+  
+  Use the walk to classify complete cleanup candidates. Tracked paths,
+  special files, delegate vetoes, the current working directory, and Git
+  metadata within the worktree can all prevent a directory from being
+  offered. Keep nested repositories opaque and offer them only when the
+  pathspec and ignored-deletion scope cover their contents. Leave ignored
+  directories outside the deletion scope opaque.
+  
+  For result-filtered walks, match positive pathspecs against emitted
+  entries and apply exclusions during traversal. Inspect ignored subtrees
+  that could contain an exclusion, or keep them out of directory summaries
+  when they remain opaque.
+  
+  Use a complete shared directory component as the traversal root and
+  compile the glob suffix separately from the literal working-directory
+  prefix. When a pathspec cannot prove that it covers an opaque repository,
+  check actual descendants before offering to delete it.
+  
+  Distinguish unspecified attributes from lookup errors and report errors
+  that can change selection. Attribute lookups use the worktree stack case.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 27 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 13 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Require absolute roots for deletion walks ([`9c4db8b`](https://github.com/GitoxideLabs/gitoxide/commit/9c4db8b8ee615a9e97f7cd9e610df384b4dd20fc))
+  - Merge pull request #3381 from GitoxideLabs/gix-index-improvements ([`97af4a7`](https://github.com/GitoxideLabs/gitoxide/commit/97af4a7160c52596588a880161b07ead194f67fb))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Separate ignored directory inspection from emission ([`55061c1`](https://github.com/GitoxideLabs/gitoxide/commit/55061c10d9da14e467cc0d78be55390df334ac0e))
+  - Merge pull request #3365 from GitoxideLabs/pathspec-improvements ([`3a268c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a268c29b2bf0e9abb56322522b383a3524dbfb1))
+  - Skip inferred walk roots that cross symlinks ([`c4b2875`](https://github.com/GitoxideLabs/gitoxide/commit/c4b287530a128b94b339255402f780dcb16f70ba))
+  - Merge pull request #3335 from GitoxideLabs/status-failure-resistance ([`6474ab7`](https://github.com/GitoxideLabs/gitoxide/commit/6474ab7f5a1479b6f70d1db17ed5f25a08102419))
+  - Make collapsed member emission a boolean ([`a663a98`](https://github.com/GitoxideLabs/gitoxide/commit/a663a98e83dbc461d198d8037b9249ca959167f2))
+  - Let status skip names without a lossless Git path ([`c2f7c31`](https://github.com/GitoxideLabs/gitoxide/commit/c2f7c31094144ff90b8ec78320cf74fe262d6e69))
+  - Expose directory and entry access errors to walk delegates ([`03410a0`](https://github.com/GitoxideLabs/gitoxide/commit/03410a04b779aa00716062b9cc7695fd8040e573))
+  - Merge pull request #3332 from GitoxideLabs/windows-junctions ([`eb52b2c`](https://github.com/GitoxideLabs/gitoxide/commit/eb52b2c9ee9a8ac1ecaa567e5ed3e2991b9d90ac))
+  - Allow read-only walks to follow Windows junctions ([`3acafa2`](https://github.com/GitoxideLabs/gitoxide/commit/3acafa2d0a4f5e7048f2d87f2a32a6e70157e322))
+  - Merge pull request #3314 from GitoxideLabs/supersede-3287 ([`d66464e`](https://github.com/GitoxideLabs/gitoxide/commit/d66464e8fd8a7d53b361622e1e810b41b990fcd6))
+  - Protect explicit paths from directory cleanup ([`b1a5c4b`](https://github.com/GitoxideLabs/gitoxide/commit/b1a5c4b248b86459e73336ce6cfde0d96c31fb0a))
+  - Merge pull request #3328 from GitoxideLabs/sharednet-review/5da5bfb1-F-18 ([`a7f25d2`](https://github.com/GitoxideLabs/gitoxide/commit/a7f25d257108f597ea24242b22088a52eb9509d7))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Opt into whole ignored directory cleanup ([`465fe65`](https://github.com/GitoxideLabs/gitoxide/commit/465fe65a0146704ca2641e4bb3758f9902c5b9e5))
+  - Keep directory summaries within pathspec and cleanup scope ([`fcfd90b`](https://github.com/GitoxideLabs/gitoxide/commit/fcfd90bb1840a0ef0ce3c294f875436c88a57a3e))
+  - Merge pull request #3255 from sambrightman/dirwalk-ignored-and-empty-collapse ([`43687a6`](https://github.com/GitoxideLabs/gitoxide/commit/43687a6cb9a167397ed5902865ac76171e7c83f1))
+  - Allow skipping ignored directory content checks ([`b01a852`](https://github.com/GitoxideLabs/gitoxide/commit/b01a852080d64d81890e5908b4c90535c0bbe4a4))
+  - Review ([`9834f2a`](https://github.com/GitoxideLabs/gitoxide/commit/9834f2a8e01bed4b69413cff74e00e30beec776e))
+  - Ignored entries don't make a collapsed directory of empty ones untracked ([`bacb4d2`](https://github.com/GitoxideLabs/gitoxide/commit/bacb4d2a55ee9fdf9917337a6115c8bca3c2ad13))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Let delegates own directory-walk cancellation ([`ca26ba5`](https://github.com/GitoxideLabs/gitoxide/commit/ca26ba5e2be61976403995833fb7cc2434c26093))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.33.0 (2026-11-22)
 
 ### Bug Fixes
@@ -137,7 +414,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 18 commits contributed to the release.
+- 19 commits contributed to the release.
 - 31 days passed between releases.
 - 3 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 2 unique issues were worked on: [#3113](https://github.com/GitoxideLabs/gitoxide/issues/3113), [#3134](https://github.com/GitoxideLabs/gitoxide/issues/3134)
@@ -153,6 +430,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3134](https://github.com/GitoxideLabs/gitoxide/issues/3134)**
   - Keep all conflict stages tracked ([`dd59ccd`](https://github.com/GitoxideLabs/gitoxide/commit/dd59ccded318fb381d092cf983c887f5880a763f))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))
   - Merge pull request #3178 from GitoxideLabs/fix-status-race ([`576bfd2`](https://github.com/GitoxideLabs/gitoxide/commit/576bfd202ca2a698ee84f299f65f7b0768916cad))

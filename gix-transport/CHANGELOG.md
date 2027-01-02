@@ -5,6 +5,382 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.64.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-5d3ff36368b54ba1452a18beeff5a3a7d3e8aa50/> clarify PQC preference, fallback, and scope
+  Following the `rustls` 0.23.49 upgrade and `curl-rust-tls` fixes in
+  #3312, #3313, and #3371, saying `rustls` "offers ... first" left
+  classical fallback behavior, process-wide `CryptoProvider` overrides,
+  `native-tls`-over-`rustls` precedence in `gix-reqwest`, and the scope of
+  hybrid key exchange implicit.
+  
+  Add one shared `document-features` note covering `X25519MLKEM768`
+  preference, classical fallback (`SECP384R1` first), process-wide
+  `CryptoProvider::install_default()` overrides, hybrid security
+  properties when negotiated, and confidentiality-only scope. Update
+  `http-client-curl-rust-tls`, `http-client-reqwest-rust-tls`,
+  `http-client-reqwest-rust-tls-trust-dns`, and
+  `http-client-reqwest-native-tls` to describe preference, classical
+  fallback, and `native-tls` precedence (with `configure_client` and
+  `gix-reqwest/http3` exceptions) consistently.
+- <csr-id-a8880f888bc2d0d739d2daa9542e8ee6985d41e7/> describe key exchange and proxy auth per backend
+  Users choosing between `gix-transport`'s HTTP features can't otherwise
+  tell which ones offer hybrid post-quantum key exchange, or that the
+  `reqwest` backend supports only Basic proxy authentication.
+  
+  State only what `gitoxide` itself determines: the `reqwest` backend
+  with `rustls` offers `X25519MLKEM768` first by default, and it rejects
+  proxy authentication methods other than Basic. For backends that use a
+  system `libcurl` or the platform's TLS library, say that those decide,
+  rather than describing current platform behavior, which changes outside
+  `gitoxide`'s control.
+
+### Bug Fixes
+
+- <csr-id-d1e413a967835377cd8d3bff054df0cd9dcdb9e5/> use curl’s effective URL for HTTP follow-up requests
+  <!-- agent -->
+  GHSA-73gc-54cj-42w9 prompted a check of how early the transport
+  can rely on a redirected repository URL. A local test with chained
+  relative redirects saw the wrong repository path while the response
+  was still streaming.
+  
+  Git's `http.c` uses `update_url_from_redirect()` on the effective URL
+  before retrying. Let curl resolve the chain and use its multi API to
+  validate the result before finishing the headers or reporting a 401.
+  This keeps the body streaming and lets the transport prepare each
+  follow-up URL and its headers together.
+  
+  Review caught two issues with truncated bodies. Tests confirmed
+  that a transfer failure could mask a completed challenge or disappear
+  behind queued data. Deliver the challenge through the headers and
+  queue the error after any body bytes. Also respect curl's timer when
+  there are no sockets to wait on, to avoid spinning during resolution.
+  
+  The regression covers 200 and 401 responses. The curl, static curl,
+  curl with rustls and reqwest transport tests passed, as did formatting
+  and library Clippy. Strict all-target Clippy flagged existing test code.
+- <csr-id-e343e671dcf925ea5e4374086ee190c618de9830/> require `rustls` 0.23.49 in curl's `rustls` backend
+  `http-client-curl-rust-tls` pulls `rustls` transitively through
+  `curl/rustls` -> `curl-sys` -> `rustls-ffi` (`^0.15`), so downstream
+  consumers with `rustls-ffi` 0.15.1 through 0.15.7 locked could upgrade
+  `gix-transport` and stay on `rustls` 0.23.46 or older, falling back to
+  classical `X25519` instead of P-384 (`SECP384R1`) against servers
+  without hybrid post-quantum support.
+  
+  Add an optional `rustls = "0.23.49"` dependency (`default-features =
+  false`) enabled by `http-client-curl-rust-tls` via `dep:rustls`. Because
+  Cargo unifies `rustls` 0.23.x requirements, this guarantees `rustls`
+  0.23.49+ (ruling out `rustls-ffi` 0.15.1 through 0.15.7, which pin older
+  `rustls`, while `rustls-ffi` 0.15.0 also accepts `^0.23.25` and
+  `Cargo.lock` locks `rustls-ffi` 0.15.8) without depending directly on
+  `rustls-ffi` (`links = "rustls_ffi"`) and without exposing a new feature
+  name.
+  
+  Also raise `gix-transport`'s `rustls` dev-dependency to `0.23.49`,
+  restrict the loopback test server to TLS 1.3, inspect
+  `ClientHello::named_groups()` via `rustls::server::Acceptor` (since
+  `rustls` 0.23.49 servers rank groups independently of client order), and
+  add a classical-only loopback server test asserting
+  `HandshakeKind::Full` so `SECP384R1` negotiates without a
+  `HelloRetryRequest`.
+- <csr-id-a79c12b2a6b17856224ff8009152a858cc059107/> use `rustls` with `http-client-curl-rust-tls`
+  Without `static-curl`, `curl-sys` links a system `libcurl` when it
+  finds one, as it always does on macOS, even with `curl`'s `rustls`
+  feature enabled. That `libcurl` uses its own TLS library, so `rustls`
+  went unused. The macOS 15 system `libcurl` we tested (SecureTransport,
+  LibreSSL 3.3.6) negotiated classical `X25519` even with servers that
+  support the hybrid post-quantum `X25519MLKEM768`.
+  
+  Enable `curl/static-curl`. The bundled `libcurl` has no default CA
+  bundle, so request the platform's certificate store
+  (`CURLSSLOPT_NATIVE_CA`) unless a CA bundle is configured, because once
+  requested, that store overrides the configured bundle. Always request it
+  for HTTPS proxies, which `libcurl` doesn't verify with that bundle.
+  
+  Require `curl` 0.4.49. `SslOpt::native_ca` first appeared in 0.4.45,
+  and from 0.4.49 the `curl-sys` it requires bundles a `libcurl` whose
+  `rustls` backend supports the platform's certificate store.
+  
+  The bundled `libcurl` is built without HTTP/2 and without NTLM and
+  Negotiate (SPNEGO) proxy authentication, which a system `libcurl` may
+  provide. Its security fixes arrive through `curl-sys` updates rather
+  than operating system updates.
+  
+  The loopback tests use a CA from `tests/fixtures/tls/generate.sh`. They
+  check that a configured CA bundle authenticates the server while
+  negotiating `X25519MLKEM768`, and that the platform's certificate store
+  rejects the test CA, for servers without a CA bundle and for HTTPS
+  proxies even with one. Each test fails on macOS when its part of the
+  fix is removed. CI now runs these tests.
+  
+  Found while checking which of `gitoxide`'s TLS backends prefer
+  post-quantum key exchange, following the Rust Foundation's 2026-12-04
+  post "Rust, Post-Quantum Cryptography, and You".
+- <csr-id-f4418d5697f981c5b81c760174522ae6057c1df5/> preserve unused proxy credentials
+  When libcurl lacks the configured HTTP proxy auth method, the request
+  can proceed without proxy authentication. Its outcome says nothing
+  about the credentials obtained from the helper. Still looking up the
+  credentials preserves existing prompt and lookup error behavior, but
+  a successful request should not store them and a failure should not
+  erase them. SOCKS authentication is configured separately.
+- <csr-id-6636a92a79c05dd2978aa43f7fa095aa57e66e5d/> make curl's `negotiate` proxy auth use SPNEGO
+  The curl backend mapped `http.proxyAuthMethod = negotiate` to
+  `CURLAUTH_DIGEST_IE`, so it never attempted SPNEGO/Kerberos, and
+  answered Digest proxy challenges with Digest credentials instead. Only
+  `anyauth` could use Negotiate.
+  
+  Git maps `negotiate` to `CURLAUTH_GSSNEGOTIATE`, and leaves
+  `CURLAUTH_DIGEST_IE` out, noting that `curl(1)` has no option for it
+  and `CURLAUTH_ANY` does not include it. Use `Auth::gssnegotiate()` to
+  match.
+  
+  The new test uses a proxy that offers only Digest: `digest` must answer
+  it and `negotiate` must not. Without the fix, `negotiate` answers with
+  `Proxy-Authorization: Digest ...`.
+  
+  With a `libcurl` that lacks SPNEGO, `negotiate` now allows no proxy
+  authentication method.
+- <csr-id-ef8411f8cb6e8b40eadb24e41b6daf264524f273/> tolerate proxy auth methods missing from libcurl
+  With `http.proxyAuthMethod = ntlm`, the curl backend fails every
+  request, even one that uses no proxy, if `libcurl` lacks NTLM. That
+  includes the `libcurl` that `curl-sys` bundles. The proxy
+  authentication method is set for every request, and a `libcurl`
+  without NTLM rejects it with `CURLE_NOT_BUILT_IN`.
+  
+  Git ignores that error, so `libcurl` keeps its default, Basic.
+  Disable HTTP proxy authentication when `libcurl` rejects the configured
+  method. This lets requests that need no proxy authentication proceed
+  and avoids sending a password via Basic when the user selected
+  another method.
+  
+  The new test checks `negotiate` and `ntlm`: a direct request must
+  succeed, and a proxy offering only Basic must not receive Basic
+  credentials. Without the fix, it fails only if `libcurl` lacks NTLM,
+  such as when built with the `curl/static-curl` feature.
+- <csr-id-07f47b781fce37b4643905f6e0e77bc2da908956/> preserve client settings across native redirects
+  <!-- agent -->
+  Manual redirect replay cannot observe the client's Referer opt-out and
+  resets its total timeout for each hop. A private path or query can become
+  a Referer, and slow redirect chains can exceed the configured request
+  budget. Execute each logical request once so `gix-reqwest` applies these
+  settings across the whole chain.
+  
+  Prepare and validate the selected proxy before each accepted redirect,
+  associate credential follow-ups with the selected helper outcome, and
+  retire clients after execution errors or proxy-changing chains. Cache
+  routing snapshots too, so changed bypass rules cannot reuse stale routes.
+  After an authority change, suppress sensitive client defaults on cached
+  base requests while preserving explicit target headers.
+  
+  The preceding `gix-reqwest` imports provide the general HTTP fixes needed
+  for native redirects: authentication follows the selected forward proxy,
+  and custom proxy headers cannot escape to another proxy or origin. Those
+  fixes apply to ordinary HTTP clients too. Git-specific URL suffix checks,
+  configuration precedence, and credential-helper routing stay in Gitoxide.
+  The fork replaces the former checkout-specific Cargo override.
+  
+  (cherry picked from commit 9121da70456bf342b6ca2d158a0bdb00021bb7c9)
+- <csr-id-149389073a0b060527527aa72197fdb0f2acae12/> honor proxy configuration with `reqwest`
+  Looked carefully at the `gix` transport options parts, but admittedly
+  skipped through the `gix-transport` changes as they are reqwest specific
+  and I am handing this off essentially, as something I never really wanted
+  to maintain. Let's see how well that will work, with optimism.
+  
+  <!-- agent -->
+  The blocking `reqwest` backend received `http::Options` but constructed
+  its client before seeing them. A configured `http.proxy` was silently
+  ignored, allowing direct requests even when only the proxy could reach
+  the destination. The regression fails with a direct DNS error against
+  `git.invalid` before this change.
+  
+  Configure the client from the effective proxy and bypass list, preserving
+  connection reuse until that configuration or its credentials change.
+  Explicit configuration overrides the environment, an empty proxy disables
+  proxying, and `no_proxy=*` also bypasses numeric addresses. Preserve the
+  configuration when restarting a failed worker so invalid proxy settings
+  cannot turn into a direct connection on retry.
+  
+  Select environment proxies for each actual request URL, after request
+  hooks and accepted redirects. Explicit proxy configuration still applies
+  to both schemes. Use Git/libcurl's documented port 1080 for HTTP proxies
+  without a port, preserving explicit ports and the usual HTTPS default.
+  
+  For `reqwest`, leave imported environment proxy values out of explicit
+  transport overrides so redirects can select the destination scheme. Keep
+  `curl`'s existing setup. Prepare credential helpers for the imported proxy
+  candidates so username-only environment URLs still obtain the matching
+  password, including after a redirect. Preserve explicit empty settings
+  while treating empty environment values as absent during fallback.
+  
+  Validate environment proxies only when their destination scheme is
+  actually requested, including redirects and URL-changing request hooks.
+  An unused scheme's proxy must not break a valid request, and a configured
+  global bypass must ignore disabled proxies entirely.
+  
+  Reuse `reqwest` for proxy routing, Basic credentials and SOCKS, and use
+  the existing credential helper callback to obtain, approve or reject
+  proxy credentials. Reject unsupported schemes, Unix socket paths, SOCKS4
+  user IDs (which reqwest otherwise silently drops), and
+  explicit authentication methods that `reqwest` cannot honor. Document
+  its preemptive Basic handling of `anyauth` and its current requirement
+  for a TLS feature when using SOCKS.
+  
+  `reqwest` strips proxy authentication on authority-changing redirects
+  without reapplying it. Execute each accepted hop separately, retaining
+  the existing redirect safety policy and reapplying proxy authentication
+  for that destination. Preserve POST-to-GET conversion, replay buffered
+  307/308 bodies, and stop when streamed bodies cannot be replayed. Do not
+  carry origin credentials across authorities or proxy headers to bypassed
+  origins. Reuse helper credentials while the selected proxy stays the same.
+  Preserve explicit `Authorization` headers over credentials embedded in the
+  origin URL, matching the previous request-builder precedence.
+  
+  Use the bypass matcher from `reqwest`'s existing `hyper-util` dependency
+  before validating or authenticating a proxy. A bypassed destination must
+  not need proxy credentials or store unvalidated ones. This introduces a
+  direct dependency but no new packages. Close streamed upload bodies before
+  reporting proxy setup errors, so the writer and header reader cannot block
+  waiting for each other.
+  
+  Approve proxy credentials even when the origin returns an error, reject
+  them only for a proxy authentication response (407), and leave them alone
+  when a connection fails without a response. Regression tests cover the
+  redirect, default-port and credential rejection findings from review.
+  Include HTTPS CONNECT rejections: `reqwest` hides their status and
+  hyper-util does not export its error type, so match the specific source
+  message until a typed API becomes available. Test 407, other tunnel
+  failures and dropped connections to protect that distinction.
+  
+  Git reference: `http.c` and `t/t5564-http-proxy.sh` at
+  `d38352cd43ab9745686d697872408bc3249a153f`. The recording-proxy regression
+  also runs `git ls-remote` with Git 2.54.0 (Apple Git-157) and verifies the
+  same absolute request target. Routing, bypass, environment precedence,
+  inline authentication and SOCKS tests are shared with the curl backend;
+  the credential-helper regression is specific to reqwest because `curl`
+  currently loses the helper password when its proxy URL has a username.
+  
+  Address the credential-isolation findings in the proxy review. Suppress
+  client-default sensitive headers across authority changes before executing
+  each hop, retaining authentication only for the selected HTTP(S) forward
+  proxy. Mark Basic credentials synthesized from origin URLs sensitive.
+  Normalize Git's `socks://` alias to SOCKS4 before proxy construction.
+  
+  Associate proxy credential follow-ups with their own helper in the opaque
+  `NextAction` handle instead of remembering the most recent helper. Carry
+  an escaped copy of the original payload so identical normalized credentials
+  from different helpers cannot collide, and restore every byte before
+  `Store` or `Erase`, including binary paths and carriage returns allowed by
+  `credential.protectProtocol=false`.
+- <csr-id-fff99b82724e728725255c15dd070c4a7e9f2499/> preserve Git SSH argument boundaries
+  I changes service program and path to execute to one argument, and quotes it,
+  possibly with special git quoting.
+  Let's see if this is the solution or causes new problems elsewhere.
+  Only on Winodws fortunately.
+  
+  <!-- agent -->
+  On Windows, the MSYS2 runtime can expand an SSH destination before
+  OpenSSH checks whether it looks like an option. Use Git-compatible
+  Windows quoting for both the SSH feature probe and the connection.
+  
+  Pass the service and the single-quoted repository path together as one
+  remote command, as Git does in `connect.c`. This keeps the path's
+  quoting through local argument parsing and into the remote shell.
+  Document the caller's quoting responsibility in `gix-url` and escape
+  raw arguments at the transport trace sites.
+
+### Changed (BREAKING)
+
+- <csr-id-91455442edca8e4ea5416036254fcb7aea9a1b02/> make HTTP proxy routing configuration-only
+  <!-- agent -->
+  `gix` already imports proxy variables under the `http_transport`
+  permission, but reqwest reread the process environment for every request
+  and libcurl could fall back to it when options were unset. This let
+  ambient proxy and bypass settings affect repositories that denied HTTP
+  environment access. It could also put reqwest routing and credential
+  helpers on different snapshots.
+  
+  Pass the repository snapshot through transport options. Reqwest still
+  selects a proxy for each destination, including on redirects, and uses
+  the same fallback values that `gix` uses to prepare credential helpers.
+  Curl keeps its selected proxy across native redirects but sets both
+  proxy and bypass options explicitly to disable environment discovery.
+  Reset the curl handle between transfers so removed settings and
+  credentials do not survive reconfiguration.
+  
+  Standalone transports no longer read proxy variables by default. Use
+  `ProxyFallback::from_environment()` to populate `http::Options::proxy_fallback`
+  or set `connect::Options::use_proxy_environment` to capture them on connect.
+  `gix free remote refs` and `gix free pack receive` opt in explicitly.
+- <csr-id-f3f91e3cf2e6d025024666ecc93aed68d382a235/> use the vendored `gix-reqwest` HTTP client
+  <!-- agent -->
+  Gitoxide's native redirects need the proxy authentication and header
+  scoping fixes carried by `gix-reqwest`. Depend on that crate through a
+  relative workspace path and a publishable version requirement. Remove the
+  upstream `reqwest` entry from the lockfile; no checkout-specific override
+  is needed.
+  
+  Configuration hooks now use `gix_reqwest` request and client-builder types.
+  Re-export the supported client as `gix_transport::gix_reqwest` so callers
+  can obtain compatible types without guessing an external dependency.
+  Callers through `gix` can use `gix::protocol::transport::gix_reqwest`.
+  Existing HTTP feature names remain available, but explicitly typed hooks
+  and callers enabling client features must migrate from `reqwest` to
+  `gix-reqwest`. Update the feature documentation and crate status accordingly.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 32 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 13 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 1 unique issue was worked on: [#3015](https://github.com/GitoxideLabs/gitoxide/issues/3015)
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **[#3015](https://github.com/GitoxideLabs/gitoxide/issues/3015)**
+  - Honor proxy configuration with `reqwest` ([`1493890`](https://github.com/GitoxideLabs/gitoxide/commit/149389073a0b060527527aa72197fdb0f2acae12))
+- **Uncategorized**
+  - Merge pull request #3449 from GitoxideLabs/fix-curl-redirect ([`2df43bb`](https://github.com/GitoxideLabs/gitoxide/commit/2df43bb25904906a7a691a028e069637e41b1e26))
+  - Use curl’s effective URL for HTTP follow-up requests ([`d1e413a`](https://github.com/GitoxideLabs/gitoxide/commit/d1e413a967835377cd8d3bff054df0cd9dcdb9e5))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Run missing feature-gated tests in QA ([`aae0af8`](https://github.com/GitoxideLabs/gitoxide/commit/aae0af872873d9a4d0fad910b5ef734a16e67828))
+  - Merge pull request #3373 from EliahKagan/copilot/run-ci/pqc-tls-docs ([`77da467`](https://github.com/GitoxideLabs/gitoxide/commit/77da46785ab4d727cadd5c4839bf77d88b5c767b))
+  - Clarify PQC preference, fallback, and scope ([`5d3ff36`](https://github.com/GitoxideLabs/gitoxide/commit/5d3ff36368b54ba1452a18beeff5a3a7d3e8aa50))
+  - Merge pull request #3371 from EliahKagan/copilot/run-ci/upgrade-rustls-p384-fallback ([`6f20ccc`](https://github.com/GitoxideLabs/gitoxide/commit/6f20ccce88998ce7464fd47ced0f05a73826533f))
+  - Require `rustls` 0.23.49 in curl's `rustls` backend ([`e343e67`](https://github.com/GitoxideLabs/gitoxide/commit/e343e671dcf925ea5e4374086ee190c618de9830))
+  - Merge pull request #3360 from EliahKagan/claude/run-ci/curl-proxy-tests-without-ntlm-spnego ([`110d3ab`](https://github.com/GitoxideLabs/gitoxide/commit/110d3abace8d657e41faa2e832dd62ee2ea96bfe))
+  - Test curl proxy auth fallbacks with a `libcurl` lacking NTLM and SPNEGO ([`2aa1036`](https://github.com/GitoxideLabs/gitoxide/commit/2aa1036598bb99a37f88930c71ec45ecaf687b6c))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3313 from EliahKagan/claude/run-ci/curl-rust-tls-static-libcurl ([`aa58158`](https://github.com/GitoxideLabs/gitoxide/commit/aa58158271427730b3fb5d88d476f2f7b5bbe736))
+  - Review ([`db6673d`](https://github.com/GitoxideLabs/gitoxide/commit/db6673dabf6eb85ba5f2c3448efe233a9cb73d13))
+  - Clarify the platform trust rejection tests ([`d4fb8e5`](https://github.com/GitoxideLabs/gitoxide/commit/d4fb8e5e4d027552d66a79b43f84929da1102eeb))
+  - Use `rustls` with `http-client-curl-rust-tls` ([`a79c12b`](https://github.com/GitoxideLabs/gitoxide/commit/a79c12b2a6b17856224ff8009152a858cc059107))
+  - Merge pull request #3312 from EliahKagan/claude/run-ci/gix-reqwest-prefer-pq-kx ([`abc3d4c`](https://github.com/GitoxideLabs/gitoxide/commit/abc3d4ca1f78df246bd00b6a54faa5eaae80e15e))
+  - Describe key exchange and proxy auth per backend ([`a8880f8`](https://github.com/GitoxideLabs/gitoxide/commit/a8880f888bc2d0d739d2daa9542e8ee6985d41e7))
+  - Merge pull request #3310 from EliahKagan/claude/run-ci/fix-negotiate-proxy-auth ([`95369ff`](https://github.com/GitoxideLabs/gitoxide/commit/95369ffe55a4c542e6a137487b466c3bd82a1819))
+  - Require the recording proxy to observe the request ([`2977312`](https://github.com/GitoxideLabs/gitoxide/commit/29773127f681b7f5858ae43b0f1966f94fae57ee))
+  - Preserve unused proxy credentials ([`f4418d5`](https://github.com/GitoxideLabs/gitoxide/commit/f4418d5697f981c5b81c760174522ae6057c1df5))
+  - Make curl's `negotiate` proxy auth use SPNEGO ([`6636a92`](https://github.com/GitoxideLabs/gitoxide/commit/6636a92a79c05dd2978aa43f7fa095aa57e66e5d))
+  - Tolerate proxy auth methods missing from libcurl ([`ef8411f`](https://github.com/GitoxideLabs/gitoxide/commit/ef8411f8cb6e8b40eadb24e41b6daf264524f273))
+  - Merge pull request #3017 from GitoxideLabs/http-proxy-reqwest ([`26224bf`](https://github.com/GitoxideLabs/gitoxide/commit/26224bfc095345a1686cab66a679e12e642ae20f))
+  - Make HTTP proxy routing configuration-only ([`9145544`](https://github.com/GitoxideLabs/gitoxide/commit/91455442edca8e4ea5416036254fcb7aea9a1b02))
+  - Preserve client settings across native redirects ([`07f47b7`](https://github.com/GitoxideLabs/gitoxide/commit/07f47b781fce37b4643905f6e0e77bc2da908956))
+  - Use the vendored `gix-reqwest` HTTP client ([`f3f91e3`](https://github.com/GitoxideLabs/gitoxide/commit/f3f91e3cf2e6d025024666ecc93aed68d382a235))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Merge pull request #3235 from GitoxideLabs/fix-ssh-call ([`27ed3a4`](https://github.com/GitoxideLabs/gitoxide/commit/27ed3a4624a90a98842eec9417c5f6c7383c4baf))
+  - Preserve Git SSH argument boundaries ([`fff99b8`](https://github.com/GitoxideLabs/gitoxide/commit/fff99b82724e728725255c15dd070c4a7e9f2499))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.63.0 (2026-11-22)
 
 ### Bug Fixes
@@ -18,7 +394,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 16 commits contributed to the release.
+- 17 commits contributed to the release.
 - 31 days passed between releases.
 - 1 commit was understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -30,6 +406,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))
   - Upgrade parsing, archive, database, and test dependencies ([`e70c28a`](https://github.com/GitoxideLabs/gitoxide/commit/e70c28a53b6de99a066741bf0285b62527f0a699))

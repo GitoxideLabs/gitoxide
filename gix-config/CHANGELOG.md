@@ -5,6 +5,266 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.64.0 (2027-01-02)
+
+### Documentation
+
+- <csr-id-88ae838f43e0ed6651ae9cbac327d4e29d8e535b/> remove the repeated summary of `format`
+  `rustdoc` joins documentation from where a module is declared with
+  documentation in its own file, without a paragraph break. The page
+  therefore opened with the same sentence twice.
+
+### New Features
+
+- <csr-id-1a2510610694f8c17f1d2fd75189a33b24e5b734/> allow writing metadata before filtered sections
+  <!-- agent -->
+  `gix config show` wrote sections by hand to annotate their sources.
+  An unterminated line could swallow the next annotation or header.
+  Let the shared writer handle line boundaries and call the annotation
+  hook only for sections that pass the filter.
+- <csr-id-e7bba7cafe5aed6f927277d8159d62266a3bb508/> support hostname-based conditional includes
+  <!-- agent -->
+  People sharing one `.gitconfig` across machines need to keep settings
+  such as work-specific identities on the machines where they apply.
+  Resolve `includeIf "hostname:<glob>"` in the common include resolver
+  so that it works for standalone config and normal repository opens.
+  
+  Git introduced the condition in `199f1a41b70` and exposes the value
+  it matches through `git var GIT_HOSTNAME` in `de8036be898`. Use its
+  case-sensitive wildmatch mode and the OS hostname on Unix and Windows.
+  
+  The regression initially loaded only the shared value. It now loads the
+  matching machine-specific file and skips the nonmatching ones, matching
+  Git's fixture output. The `gix-config` tests, `gix` repository config
+  tests, ARM64 Windows cross-check, and `gix-config` Clippy check passed.
+- <csr-id-762562fff2cf6e838638574f88b1ee1f8a7c1557/> expose the `SectionFilter` trait
+  <!-- agent -->
+  Let downstream helpers name the configuration section predicate bound
+  without giving up direct calls with stateful closures. Use it for the
+  generic section filters in `gix-config` and `gix`, leaving function
+  pointer APIs unchanged.
+- <csr-id-6d8c7f378daea5aa3fdd7cb847ad279f05fa3764/> add `File::strings_implicit()`
+  A multivalued key can contain both bare entries and explicit empty
+  strings. Add the plural counterpart to `File::string_implicit()` so
+  callers can distinguish those cases for every occurrence, in config
+  order. Normalize explicit values, including continued lines.
+  
+  Cover repeated sections, implicit entries, and explicit empty values
+  in both lossless and lossy parsing.
+
+### Bug Fixes
+
+- <csr-id-13134f9bd41504981077411272eb010dd60d8f8b/> anchor `gitdir:./` patterns at the real config parent
+  <!-- agent -->
+  Git matches the directory containing the resolved config file literally,
+  even if it contains glob characters. Relative include targets still use
+  the spelling of the filename through which the config was loaded.
+  
+  Apply the trailing-slash rule *after* expanding the prefix so empty
+  `gitdir:` and `gitdir/i:` patterns continue to match descendants.
+- <csr-id-1097b6c764d4f44b0a4e8ccb5a8c5f8d286a937a/> check include targets before enforcing the depth limit
+  <!-- agent -->
+  Git reads the tenth included file even when it names a missing eleventh
+  file. Count existing targets and honor the caller’s I/O error policy.
+  
+  A bare `path` lacks a required value. An explicit empty value resolves
+  relative to the including file and can name a directory. Report these
+  errors instead of silently skipping the directive.
+- <csr-id-dd9f777fb6eb654460f9b3681cb649ae71aa6926/> reject remote URLs in conditional includes during the `hasconfig` scan
+  <!-- agent -->
+  A conditional file could supply the URL that decides whether to load
+  it. Git checks even deferred branches for forbidden URLs during its
+  lookahead. Follow them for validation without reporting inactive paths
+  to observers, and share hostname lookups across both passes.
+- <csr-id-710f55f74c0ae0d3ca4cd095fdba9565185a054a/> resolve `hasconfig` across configuration sources
+  <!-- agent -->
+  Repository opening already collects file and environment settings
+  together. The standalone loaders still resolved each source separately,
+  so a global condition could miss a remote URL in a later local include.
+  
+  Resolve the combined input once. When insertion displaces the next
+  source’s leading comments, put them after the entire expansion, even
+  if its final comment lacks a newline.
+- <csr-id-6a9b8535d33bdc2659df3051f43b1351afa28a96/> expand includes at each `path` directive
+  <!-- agent -->
+  The two sibling paths in #3384 already take effect in declaration order
+  since `8b38ce3fe7`. The resolver still placed all keys in their parent
+  section before the included files. A later key in that section must be
+  able to override a value from an intervening include.
+  
+  Resume the parent at the next key with the same metadata. Insert a
+  comment-only file directly into the body so its comments stay with the
+  directive without adding a section. Compare the resulting value order
+  with Git before and after serialization.
+- <csr-id-b1a0dd5b4a3a3bfdd9ebebe7412604a242e5d441/> accept a stray carriage return before a quoted subsection
+  `Git` skips every whitespace byte but a line ending between the name of
+  a section and a quoted subsection, so it reads `[remote\r"origin"]`.
+  `gix-config` only skipped spaces and tabs there and rejected the whole
+  file. #3345 moved the two other places where this matters to
+  `take_git_whitespace1()`; the section header was left out.
+  
+  The header uses it as well now. A line ending is still an error there,
+  and so is a carriage return that is not followed by a quote, as in
+  `Git`.
+  
+  Six rows of `make_parse_baseline.sh` are answered by `Git` itself, like
+  the other rows; three of them fail without this change.
+  
+  Of 10,956 generated configuration files, 18 differed from `Git` for
+  this reason. With the change, `gix-config` and `Git 2.53.0` accept and
+  reject the same files and list the same values, except for 59 files
+  with a NUL byte, which `git config --list` does not show in full. Git
+  2.43.0 gives the same answers on all 18.
+- <csr-id-ef0dcabe2129c0c8595b2214256c4668fbaa5c72/> skip carriage returns between lines like Git
+  Git treats a carriage return that isn't part of a line ending as whitespace
+  between lines, after section headers and after values. `gix-config` only skipped
+  spaces and tabs there, so it rejected the entire file.
+  
+  This affects files whose line endings were converted to `CRLF` twice, which leaves
+  `\r\r\n` behind, as well as values followed by a single `\r` at the end of the file.
+  
+  A carriage return between a key and its `=` is still rejected, like in Git.
+- <csr-id-9aadfea1aa5fc9c3aeefc1a4dcce6bb129ec0184/> resolve rooted includes on the current Windows drive
+  <!-- agent -->
+  Treating a drive-less rooted include as relative to the including file
+  can redirect it to that file's drive. It also rejects the include if a
+  configuration source supplies no filename.
+  
+  Use `Path::has_root()` to pass rooted includes through for filesystem
+  resolution, as Git does.
+- <csr-id-5801c94ad877114f3ee1923f3b56df9d860e9034/> filter serialized sections once in file order
+  <!-- agent -->
+  With unterminated frontmatter, the serializer called the filter on
+  sections in map order to decide whether to write a separator. It
+  then called the same predicate again in file order, so a stateful
+  filter could drop or select the wrong section.
+  
+  Write the frontmatter separator just before the first accepted
+  section. If no section is accepted, leave the frontmatter as-is.
+- <csr-id-db6a524f6a9c87ba7db06d6adb6358846b6ad4cb/> edit multivalues in file order
+  <!-- agent -->
+  Includes can insert sections between existing ones, so allocation
+  order can differ from file order. Sorting mutable multivalue entries
+  by section ID made their indices disagree with read-only lookup and
+  could edit a different value than the caller selected.
+  
+  Collect entries directly in file order and verify that indexed edits
+  still target the included value after either form of include resolution.
+- <csr-id-8b38ce3fe70ab47b8d057c268f44f73b03452346/> resolve sibling include paths in declaration order
+  Each `path` in a single include section used the same insertion point,
+  so the first file took precedence over later files. Reuse the insertion
+  cursor from `append_or_insert` to place each sibling after the entire
+  preceding file, including any nested includes. Keep resolving relative
+  paths against the declaring section, regardless of where they are
+  inserted.
+- <csr-id-0bbf42d86287fe0db6e25813d4f61b6ef8af9331/> honor case-insensitive include section names
+  Compare `include` and `includeIf` section names without regard to ASCII
+  case when resolving includes. Otherwise a valid `[INCLUDE]` or
+  `[includeif "onbranch:main"]` silently skips the referenced file.
+  Leave the subsection condition case-sensitive, as in Git.
+- <csr-id-f4cf81dc403bb71fb509c619cb4741fc9e60eaeb/> keep appended frontmatter in file order
+  The last allocated section ID is not necessarily the last section in the
+  file. Removing that section made leading comments in an appended file
+  disappear; resolving an include before the end of the file could put
+  them in the middle instead.
+  
+  Read the predecessor from `section_order` before appending any sections.
+  With no surviving sections, extend the file frontmatter instead. Drop
+  postmatter when its section is removed rather than retaining events
+  that can no longer be serialized.
+
+### Other
+
+- <csr-id-e93b934560df1c0ef2b8f87d2ccfa27be2e3abe7/> skip the tab-continuation baseline record on Git older than 2.45.0
+
+### Changed (BREAKING)
+
+- <csr-id-648758c12520b32d367881007f3d3c70afe31756/> require an explicit base for relative include resolution
+  <!-- agent -->
+  Use the supplied directory for global paths, root files and their includes.
+  Otherwise the process directory can select an unrelated root file before
+  include resolution even starts.
+  
+  Resolve the including file strictly for `gitdir:./` rather than retrying
+  with missing parents. Keep its original spelling for include targets.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-51f34b77886bb1c6ad1e7beaecfd70c5c9510f3d/> resolve Git directories before matching conditional includes
+  <!-- agent -->
+  Matching the supplied path first could load an include for a Git
+  directory with an unresolvable parent. Match `gitdir` and `gitdir/i`
+  against the strictly resolved path first. If it resolves but does not
+  match, try its absolute spelling with symlinks intact. Anchor relative
+  paths to the supplied working directory so both matches use the same
+  base.
+  
+  Repository opening supplies the working directory it already captured.
+  When `gix::config()` loads settings before `init`, allow missing parent
+  directories so a conditional include can still set
+  `core.sharedRepository` for the destination.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 42 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 21 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Require an explicit base for relative include resolution ([`648758c`](https://github.com/GitoxideLabs/gitoxide/commit/648758c12520b32d367881007f3d3c70afe31756))
+  - Anchor `gitdir:./` patterns at the real config parent ([`13134f9`](https://github.com/GitoxideLabs/gitoxide/commit/13134f9bd41504981077411272eb010dd60d8f8b))
+  - Allow writing metadata before filtered sections ([`1a25106`](https://github.com/GitoxideLabs/gitoxide/commit/1a2510610694f8c17f1d2fd75189a33b24e5b734))
+  - Check include targets before enforcing the depth limit ([`1097b6c`](https://github.com/GitoxideLabs/gitoxide/commit/1097b6c764d4f44b0a4e8ccb5a8c5f8d286a937a))
+  - Reject remote URLs in conditional includes during the `hasconfig` scan ([`dd9f777`](https://github.com/GitoxideLabs/gitoxide/commit/dd9f777fb6eb654460f9b3681cb649ae71aa6926))
+  - Resolve `hasconfig` across configuration sources ([`710f55f`](https://github.com/GitoxideLabs/gitoxide/commit/710f55f74c0ae0d3ca4cd095fdba9565185a054a))
+  - Expand includes at each `path` directive ([`6a9b853`](https://github.com/GitoxideLabs/gitoxide/commit/6a9b8535d33bdc2659df3051f43b1351afa28a96))
+  - Merge pull request #3392 from GitoxideLabs/implicit-core-autocrlf ([`47d1db0`](https://github.com/GitoxideLabs/gitoxide/commit/47d1db0d9049a8ad67f9976c426ddf682bfbcb8f))
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Merge pull request #3422 from EliahKagan/claude/undoubled-module-docs ([`47eca4e`](https://github.com/GitoxideLabs/gitoxide/commit/47eca4ec75fb346c06549b38ba644ff312f7c5ea))
+  - Remove the repeated summary of `format` ([`88ae838`](https://github.com/GitoxideLabs/gitoxide/commit/88ae838f43e0ed6651ae9cbac327d4e29d8e535b))
+  - Merge pull request #3397 from GitoxideLabs/include-hostname ([`07b0625`](https://github.com/GitoxideLabs/gitoxide/commit/07b0625ea85f68d04a77283e3b2128b63ce7cc34))
+  - Support hostname-based conditional includes ([`e7bba7c`](https://github.com/GitoxideLabs/gitoxide/commit/e7bba7cafe5aed6f927277d8159d62266a3bb508))
+  - Merge pull request #3368 from Meloneat/fix-gix-config-stray-cr-before-quoted-subsection ([`bd8a4b3`](https://github.com/GitoxideLabs/gitoxide/commit/bd8a4b3fd87366a568a13618bbfe0459b5259428))
+  - Accept a stray carriage return before a quoted subsection ([`b1a0dd5`](https://github.com/GitoxideLabs/gitoxide/commit/b1a0dd5b4a3a3bfdd9ebebe7412604a242e5d441))
+  - Merge pull request #3345 from crimson1c/fix/config-stray-cr ([`ffcd876`](https://github.com/GitoxideLabs/gitoxide/commit/ffcd876a05886e260d15107dcaab194202d74651))
+  - Review ([`def1fb4`](https://github.com/GitoxideLabs/gitoxide/commit/def1fb4252a6b4cb1fdf6da50ebe66e0efb4014c))
+  - Skip carriage returns between lines like Git ([`ef0dcab`](https://github.com/GitoxideLabs/gitoxide/commit/ef0dcabe2129c0c8595b2214256c4668fbaa5c72))
+  - Merge pull request #3328 from GitoxideLabs/sharednet-review/5da5bfb1-F-18 ([`a7f25d2`](https://github.com/GitoxideLabs/gitoxide/commit/a7f25d257108f597ea24242b22088a52eb9509d7))
+  - Test Windows `gitdir` includes through a missing detour ([`7e60945`](https://github.com/GitoxideLabs/gitoxide/commit/7e6094537c9fda09dededcb6f2551e9533a7aaa4))
+  - Resolve Git directories before matching conditional includes ([`51f34b7`](https://github.com/GitoxideLabs/gitoxide/commit/51f34b77886bb1c6ad1e7beaecfd70c5c9510f3d))
+  - Resolve rooted includes on the current Windows drive ([`9aadfea`](https://github.com/GitoxideLabs/gitoxide/commit/9aadfea1aa5fc9c3aeefc1a4dcce6bb129ec0184))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Review ([`797bdfd`](https://github.com/GitoxideLabs/gitoxide/commit/797bdfdbc958423c4f5a9cb0725edee63320b067))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Expose the `SectionFilter` trait ([`762562f`](https://github.com/GitoxideLabs/gitoxide/commit/762562fff2cf6e838638574f88b1ee1f8a7c1557))
+  - Add `File::strings_implicit()` ([`6d8c7f3`](https://github.com/GitoxideLabs/gitoxide/commit/6d8c7f378daea5aa3fdd7cb847ad279f05fa3764))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Filter serialized sections once in file order ([`5801c94`](https://github.com/GitoxideLabs/gitoxide/commit/5801c94ad877114f3ee1923f3b56df9d860e9034))
+  - Edit multivalues in file order ([`db6a524`](https://github.com/GitoxideLabs/gitoxide/commit/db6a524f6a9c87ba7db06d6adb6358846b6ad4cb))
+  - Review ([`752335c`](https://github.com/GitoxideLabs/gitoxide/commit/752335c6a61ec204ac0ef030ea49999b42b4d7fb))
+  - Resolve sibling include paths in declaration order ([`8b38ce3`](https://github.com/GitoxideLabs/gitoxide/commit/8b38ce3fe70ab47b8d057c268f44f73b03452346))
+  - Review ([`361d22a`](https://github.com/GitoxideLabs/gitoxide/commit/361d22a345a53fd4999906b71f18da0695dc683b))
+  - Honor case-insensitive include section names ([`0bbf42d`](https://github.com/GitoxideLabs/gitoxide/commit/0bbf42d86287fe0db6e25813d4f61b6ef8af9331))
+  - Review ([`aa04069`](https://github.com/GitoxideLabs/gitoxide/commit/aa04069459069eab073c54fd156f02c69bb9686c))
+  - Keep appended frontmatter in file order ([`f4cf81d`](https://github.com/GitoxideLabs/gitoxide/commit/f4cf81dc403bb71fb509c619cb4741fc9e60eaeb))
+  - Merge pull request #3291 from hossamradwaneg87-max/fix/gix-config-baseline-git-version-gate ([`a6ad136`](https://github.com/GitoxideLabs/gitoxide/commit/a6ad1362446dfa022c2c854141ad895091be7bdf))
+  - Review ([`1f379ce`](https://github.com/GitoxideLabs/gitoxide/commit/1f379ce5faf6e35a5d19361f13ef9eee5b1c0c60))
+  - Skip the tab-continuation baseline record on Git older than 2.45.0 ([`e93b934`](https://github.com/GitoxideLabs/gitoxide/commit/e93b934560df1c0ef2b8f87d2ccfa27be2e3abe7))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.63.0 (2026-11-22)
 
 ### New Features
@@ -98,7 +358,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 22 commits contributed to the release.
+- 23 commits contributed to the release.
 - 31 days passed between releases.
 - 7 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3224](https://github.com/GitoxideLabs/gitoxide/issues/3224)
@@ -112,6 +372,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3224](https://github.com/GitoxideLabs/gitoxide/issues/3224)**
   - Treat empty `GIT_CONFIG_COUNT` as zero ([`3304b2b`](https://github.com/GitoxideLabs/gitoxide/commit/3304b2b0cc10ed6c7f6838f5013dc01dc6aa8f62))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3226 from GitoxideLabs/fix-config-count-parsing ([`c33eebd`](https://github.com/GitoxideLabs/gitoxide/commit/c33eebd4c4965733afd84ca738bfe6c9c037a8ce))
   - Merge pull request #3218 from GitoxideLabs/fix-issues ([`3599c4e`](https://github.com/GitoxideLabs/gitoxide/commit/3599c4e9f044f85828d1f0b1f55213538d729e7d))
@@ -4921,6 +5182,7 @@ This is a maintenance release without functional changes.
 <csr-unknown>
 <csr-unknown>
 <csr-unknown>
+<csr-unknown>
 lenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopen<csr-unknown>
 lenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopen<csr-unknown>
 lenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopen<csr-unknown>
@@ -4939,6 +5201,7 @@ lenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfr
 lenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopen<csr-unknown>
 lenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopen<csr-unknown>
 lenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopenlenfrom_envopen<csr-unknown/>
+<csr-unknown/>
 <csr-unknown/>
 <csr-unknown/>
 <csr-unknown/>

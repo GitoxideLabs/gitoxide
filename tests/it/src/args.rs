@@ -17,7 +17,8 @@ pub struct Args {
 pub enum Subcommands {
     /// Convert one YAML document to JSON on stdout.
     ///
-    /// Duplicate keys, non-string mapping keys, non-finite numbers, and multiple documents are rejected.
+    /// QA uses the same parser for workflows and local action manifests.
+    /// It rejects duplicate keys, non-string mapping keys, non-finite numbers, and multiple documents.
     YamlToJson {
         /// Read this file, or stdin if omitted or `-`.
         file: Option<PathBuf>,

@@ -5,6 +5,206 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.71.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-0efd69478d93bae69e1a34a8a1454b7f5e705d99/> log symbolic ref updates and initialize linked worktree `HEAD`
+  <!-- agent -->
+  A linked worktree needs `HEAD` before its repository can be opened.
+  Writing the file directly assumes a particular storage backend and
+  leaves the caller responsible for syncing it and creating its reflog.
+  
+  Add `file::Store::to_linked_worktree()` to share common references and
+  inherit the source store’s write settings without its namespace. This
+  lets one transaction initialize the private `HEAD` and its reflog without
+  updating the branch, even when the branch is packed.
+  
+  Follow Git’s files backend for symbolic updates. Resolve the old target
+  while holding the reference lock during preparation, then resolve the
+  new target just before publication, as in `parse_and_write_reflog()`.
+  Look up each target by its exact name. An unborn old target contributes
+  the null ID; a dangling new target gets no log entry. This removes the
+  need to treat `PreviousValue::ExistingMustMatch` as a source of object
+  IDs for clones.
+  
+  Switching branches, attaching or detaching `HEAD` can matter even when
+  the commit stays the same. Compare these transitions against Git’s
+  reflog, and keep pruning an unchanged loose ref out of the log.
+- <csr-id-d1a462778eda95a1e28cdbf0f7afc554d3ddb746/> peel packed refs without object lookups where the header allows it
+  A `packed-refs` file written by `git pack-refs` starts with
+  `# pack-refs with: peeled fully-peeled sorted`, promising that every annotated
+  tag in it has its peeled object recorded on a `^` line below it. A ref without
+  one is therefore not an annotated tag, and is its own peeled object. `git` relies
+  on that (`packed-backend.c` marks such refs `REF_KNOWS_PEELED`), as it does for
+  `refs/tags/` alone under the older `peeled` trait.
+  
+  `gix-ref` parsed the trait but didn't use it, so peeling any packed ref without
+  a `^` line looked up and decoded its object only to learn it isn't a tag. Now the
+  `Reference` made from a packed ref, when found or iterated, has its `peeled` set
+  to its target where the header promises it, and `peel_to_id()` returns it without
+  touching the object database.
+  
+  Motivated by `argus`, a multi-repository status tool built on `gix`, where
+  peeling the 259 remote-tracking branches of an Emacs clone took about 2ms warm
+  and up to 45ms with a cold disk cache, all of it reading commits whose ids were
+  already the answer.
+
+### Bug Fixes
+
+- <csr-id-ebc6a51b42090b1940f7fe4968d014247d38c8ed/> hold the packed-refs lock through loose reference deletion
+  <!-- agent -->
+  Publishing by renaming `packed-refs.lock` released the lock while the
+  loose copy still existed. A concurrent `git pack-refs` could pack that
+  copy again, resurrecting a reference even though deletion succeeded.
+  
+  Stage the replacement in `packed-refs.new` and retain the independent
+  lock until loose deletions finish. Even a loose-only deletion needs
+  that lock, but it need not create or rewrite `packed-refs`. Reload the
+  snapshot under the lock so a rewrite cannot overwrite changes made by
+  a previous lock holder on the basis of a stale snapshot.
+- <csr-id-ab4374aab018a137e5bffe8a9e92b56f153d1e17/> skip packed deletions when packed-refs is absent
+  <!-- agent -->
+  A reference deletion can wait for another transaction to release
+  `packed-refs.lock` and then acquire it with no `packed-refs` file on
+  disk. The packed transaction kept the deletion with no snapshot and
+  failed at commit when it tried to remove the absent file.
+  
+  Git 2.54 lets `git update-ref -d` succeed for loose and already-absent
+  refs once the lock becomes available. Git's `files_transaction_prepare()`
+  checks whether the packed transaction is needed after acquiring the lock.
+  
+  Skip deletions with no packed snapshot, just as for an existing
+  snapshot without the ref. The regression test exercises the state
+  after lock acquisition and verifies the lock lifecycle without relying
+  on thread timing.
+  
+  The regression test failed with `NotFound` before the fix and passed
+  after it. The `gix-ref` tests passed with all features and parallelism
+  for SHA-1 and SHA-256, and the `refs` tests passed without default features.
+- <csr-id-f32ca6fae90d77c4f363b6c336e6b67560ea2bd0/> snapshot loose refs before reading packed refs
+  Basically a rewrite of the `LooseThenPacked` iterator to support
+  loose snapshots that Git also has to prevent a race.
+  Quite some effort to fight the filesystem, and I take it just because
+  the code is probably in a better shape than before.
+  
+  Reviewed it, but just skimmed over the overlay iterator, making sure the
+  data structure is as simple as it can be.
+  
+  <!-- agent -->
+  Git publishes `packed-refs` before pruning loose refs. Read the matching
+  loose subtree before acquiring the packed snapshot, so packing cannot
+  hide a live ref in a nested directory the iterator has yet to visit.
+  
+  Keep the validated `SharedBufferSnapshot` directly. An offset-based
+  cursor lets the iterator read its owned snapshot without borrowing from
+  itself or cloning the packed buffer. Store loose names and symbolic
+  targets in one buffer, and keep a decoded packed record pending until
+  the merge consumes it.
+  
+  Report packed-file load errors when creating the iterator, not the
+  platform. Test snapshot retention across packing and replacement, and
+  bound allocations during iterator construction and traversal.
+- <csr-id-3a782c28dc7bc5656b7c9d132be5dc2da2861293/> read loose refs that vanish while iterating from a fresh `packed-refs`
+  `LooseThenPacked` lists a directory of loose refs and opens each file later.
+  If `git pack-refs --prune` runs in between, which `git gc --auto` does after
+  pushes, a listed file is gone by the time it is opened. The ref still exists
+  in `packed-refs`, but the iterator returned `Could not read reference` for it.
+  A ref deleted in between failed the same way.
+  
+  Iterators from `file::Store::iter()` now read `packed-refs` afresh when a
+  listed loose file is missing. Git writes `packed-refs` before it removes loose
+  files, so the fresh file has the ref unless it was deleted, and a deleted ref
+  is skipped. Loose-only iteration still reports the missing file.
+  
+  This was found in a server-side pre-receive hook that lists `refs/heads/`
+  with `gix` while other pushes and `git gc --auto` run on the same repository.
+  An unrelated push was refused because one branch was packed mid-listing.
+- <csr-id-a2b6a7387328e2624796670811403213ad4bfdf5/> preserve peel guarantees when rewriting packed refs
+  <!-- agent -->
+  Packed-ref transactions peel new targets and copy retained records.
+  Writing `fully-peeled` after copying records from a headerless or
+  `peeled` file can make older Git omit the peeled target of an annotated
+  tag that has no `^` line.
+  
+  Carry the input's advertised peel coverage through the rewrite so older
+  Git can still peel those refs through its object database.
+- <csr-id-6ee3176cf79de5f58868c88cfbf376c54762195b/> the strongest peel trait in a packed-refs header wins, in any order
+  The header parser let whichever of `peeled` and `fully-peeled` came last
+  decide, so `fully-peeled peeled` read as `peeled`. `fully-peeled`
+  promises everything `peeled` does, and git takes it whenever it's there.
+  The levels are now ordered by strength and the strongest seen is kept.
+
+### Performance
+
+- <csr-id-191384ef060938938b249f3c581228d87a9d2400/> avoid rebuilding already sorted packed refs
+  <!-- agent -->
+  Older `packed-refs` files may be ordered even when their headers omit the
+  `sorted` trait. Like Git, check the order before allocating a replacement
+  buffer, so these files can retain their original backing, including a
+  memory map.
+  
+  Keep validating records during that check. When the input is out of
+  order, sort borrowed records and copy them whole into a presized buffer
+  instead of reserializing fields. This also preserves peeled lines and
+  line endings on read; the transaction writer still emits LF.
+
+### New Features (BREAKING)
+
+- <csr-id-10c3d94371f52360b0464d38f6bfcdba3a4c624d/> support synchronization of reference files
+  <!-- agent -->
+  Use the file store's selected method to sync loose and packed reference
+  lock files before publication, matching Git's reference backends.
+  Reflog-only edits keep their locks without syncing a temporary
+  reference.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 27 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 10 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 1 unique issue was worked on: [#3406](https://github.com/GitoxideLabs/gitoxide/issues/3406)
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **[#3406](https://github.com/GitoxideLabs/gitoxide/issues/3406)**
+  - Skip packed deletions when packed-refs is absent ([`ab4374a`](https://github.com/GitoxideLabs/gitoxide/commit/ab4374aab018a137e5bffe8a9e92b56f153d1e17))
+- **Uncategorized**
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Log symbolic ref updates and initialize linked worktree `HEAD` ([`0efd694`](https://github.com/GitoxideLabs/gitoxide/commit/0efd69478d93bae69e1a34a8a1454b7f5e705d99))
+  - Use portable creation permissions for locks, packed refs and objects ([`fc9dd36`](https://github.com/GitoxideLabs/gitoxide/commit/fc9dd3651e6130313936822d5dd063a6c84515d2))
+  - Hold the packed-refs lock through loose reference deletion ([`ebc6a51`](https://github.com/GitoxideLabs/gitoxide/commit/ebc6a51b42090b1940f7fe4968d014247d38c8ed))
+  - Support synchronization of reference files ([`10c3d94`](https://github.com/GitoxideLabs/gitoxide/commit/10c3d94371f52360b0464d38f6bfcdba3a4c624d))
+  - Merge pull request #3436 from krlvi/fix-config-flush ([`08d70db`](https://github.com/GitoxideLabs/gitoxide/commit/08d70db7730e3424fed44ea52744a446133bd4d5))
+  - Merge pull request #3410 from yuxino/fix-rustdoc-redundant-monitor-links ([`4ef6b6f`](https://github.com/GitoxideLabs/gitoxide/commit/4ef6b6f18fa2210e5474b60625531c6784b1557a))
+  - Fix Clippy warnings from Rust 1.101 ([`53fba1b`](https://github.com/GitoxideLabs/gitoxide/commit/53fba1b0584364155257042b97630be2542e0111))
+  - Merge pull request #3408 from GitoxideLabs/locked-packed-refs ([`6fabfbf`](https://github.com/GitoxideLabs/gitoxide/commit/6fabfbf74efe329969d9ef703ef903f6b5718572))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Merge pull request #3249 from OlegStotsky/fix-vanished-loose-refs ([`c195542`](https://github.com/GitoxideLabs/gitoxide/commit/c195542db4029da599fe98abc59a679fa00e0979))
+  - Snapshot loose refs before reading packed refs ([`f32ca6f`](https://github.com/GitoxideLabs/gitoxide/commit/f32ca6fae90d77c4f363b6c336e6b67560ea2bd0))
+  - Benchmark loose and packed reference iteration in `gix-ref` ([`a0f2474`](https://github.com/GitoxideLabs/gitoxide/commit/a0f2474838962243d7c10cf09ff32b127d421193))
+  - Read loose refs that vanish while iterating from a fresh `packed-refs` ([`3a782c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a782c28dc7bc5656b7c9d132be5dc2da2861293))
+  - Merge pull request #3254 from sambrightman/peel-fully-peeled-packed-refs ([`4100956`](https://github.com/GitoxideLabs/gitoxide/commit/410095603098a784bfe11d345a076c5d16d729f4))
+  - Avoid rebuilding already sorted packed refs ([`191384e`](https://github.com/GitoxideLabs/gitoxide/commit/191384ef060938938b249f3c581228d87a9d2400))
+  - Preserve peel guarantees when rewriting packed refs ([`a2b6a73`](https://github.com/GitoxideLabs/gitoxide/commit/a2b6a7387328e2624796670811403213ad4bfdf5))
+  - Review ([`6c748b0`](https://github.com/GitoxideLabs/gitoxide/commit/6c748b08cddcff6934c3faea814fb1effaae75d2))
+  - The strongest peel trait in a packed-refs header wins, in any order ([`6ee3176`](https://github.com/GitoxideLabs/gitoxide/commit/6ee3176cf79de5f58868c88cfbf376c54762195b))
+  - Peel packed refs without object lookups where the header allows it ([`d1a4627`](https://github.com/GitoxideLabs/gitoxide/commit/d1a462778eda95a1e28cdbf0f7afc554d3ddb746))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.70.0 (2026-11-22)
 
 ### Performance
@@ -65,7 +265,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 22 commits contributed to the release.
+- 23 commits contributed to the release.
 - 31 days passed between releases.
 - 4 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3090](https://github.com/GitoxideLabs/gitoxide/issues/3090)
@@ -79,6 +279,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3090](https://github.com/GitoxideLabs/gitoxide/issues/3090)**
   - Add resolving reference lookup APIs ([`ce788e3`](https://github.com/GitoxideLabs/gitoxide/commit/ce788e3be0265a9ccd985d724361695631ffaa9e))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3230 from GitoxideLabs/allocation-free-ref-iteration ([`732cc15`](https://github.com/GitoxideLabs/gitoxide/commit/732cc157a1481fe9180fa30d926ad2dcf0a8d5d6))
   - Accept reusable buffers for ref iteration and peeling ([`f7558db`](https://github.com/GitoxideLabs/gitoxide/commit/f7558dbde81c5a7c11bdcb8adc814899477eec4c))

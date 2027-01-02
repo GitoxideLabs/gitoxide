@@ -300,14 +300,16 @@ even if only one caller needs the change today. Keep caller-specific policy with
 - High-level docs: README.md, CONTRIBUTING.md, DEVELOPMENT.md
 - Crate status: crate-status.md
 - Stability guide: STABILITY.md
-- Always update docs if directly related to code changes
+- Update documentation directly affected by code changes. Edit `DEVELOPMENT.md` only when a
+  guiding principle changes. Document infrastructure and tooling changes in the relevant
+  command help, recipe, manifest or script.
 - Updating any `CHANGELOG.md` file, at the repository root or in a crate, is forbidden.
   These files are generated from conventional commits; express changelog-worthy changes through commit messages instead.
 
 ## CI and Releases
 
 - For end-to-end tests of `.github/workflows/release.yml` or changes affecting release builds, follow
-  [Testing the release workflow](DEVELOPMENT.md#testing-the-release-workflow) and the
+  [Testing the release workflow](CONTRIBUTING.md#testing-the-release-workflow) and the
   [test-release-workflow skill](.agents/skills/test-release-workflow/SKILL.md).
   This includes planning a test and verifying a completed run.
   Never trigger a test upstream or by manual dispatch.

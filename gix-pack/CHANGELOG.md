@@ -5,6 +5,356 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.79.0 (2027-01-02)
+
+### Bug Fixes
+
+- <csr-id-bf4fc72efea43db6f89c3fa7a904181ec6a82152/> gate `bundle::write` on `not(target_arch = "wasm32")`
+  `gix-pack/Cargo.toml` already omits `gix-tempfile` and `gix-fs` on Wasm
+  using `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`, but
+  `bundle::write`, `BytesToEntriesIter::new_for_indexing`, and four test
+  blocks were gated on `not(feature = "wasm")` instead. That made `wasm`
+  a subtractive feature: enabling `--all-features` (as `docs.rs` does) on
+  non-Wasm targets removed `pub mod write` and
+  `Bundle::write_to_directory()`, breaking intra-doc links and omitting
+  `bundle::write` from `docs.rs`, while `wasm32` builds with
+  `streaming-input` and without `wasm` failed to compile.
+  
+  Switch those six `not(feature = "wasm")` gates to
+  `not(target_arch = "wasm32")`, keep `all-features = true` in
+  `[package.metadata.docs.rs]` without the redundant `features` array,
+  gate the `BytesToEntriesIter` doc link to `Bundle::write_to_directory()`
+  on `not(target_arch = "wasm32")`, and fix `iter_from_counts::ProgressId`
+  to link to `iter_from_counts()` instead of
+  `Bundle::write_to_directory()`.
+- <csr-id-05b50099aa3005f105f5929da9cc128e0efb30d4/> adjust `OFS_DELTA` offsets when thin-pack shifts cancel to zero
+  Completing a thin pack inserts missing base objects (positive shift) and
+  rewrites `REF_DELTA` headers to shorter `OFS_DELTA` headers (negative
+  shift). When earlier insertions and header shrinkages summed to zero,
+  `LookupRefDeltaObjectsIter` skipped adjusting subsequent `OFS_DELTA`
+  base distances even though entries between the delta and its base had
+  moved, leaving the delta pointing at the wrong offset.
+  
+  Check whether any size changes have been recorded rather than whether
+  their cumulative sum is non-zero.
+- <csr-id-038716537dcdce99bd18b0c623b23bdc45666e8e/> stop the pack writer after the first error
+  <!-- agent -->
+  The background reader buffers entries in batches. When writing fails,
+  end the iterator so it delivers the error immediately, even if the
+  remaining input has stalled. Treat failed finalization the same way.
+  
+  Use a Git-generated thin pack to check that the completed pack contains
+  the same objects as Git's completed pack.
+- <csr-id-97306b58b1b0459c3b61819dc761618e66761c2e/> write pack data when eager indexing has a base lookup
+  With a base lookup, `Bundle::write_to_directory_eagerly()` skipped the pass-through copy but never wrote the resolved entries. Indexing a non-empty pack then tried to read object bytes from an empty temporary file.
+  
+  Use `EntriesToBytesIter` as in the synchronous writer so the pack header and trailer describe the completed pack. Drop each compressed payload once written: the indexer needs its offsets and CRC, not the bytes in the reader thread’s queued chunks.
+  
+  Exercise both sides of the reader-thread threshold with an external base. Check the resulting pack with `git verify-pack`, compare its index to `git index-pack`, and read the resolved blob with `git cat-file`.
+- <csr-id-f1aec50c11c1f4ad8e67bd3b30512078d0cbc5ee/> handle empty packs in delta-tree traversal statistics
+  An empty pack has no roots or deltas to average. Leave the statistics at their defaults when the node count is zero, rather than dividing by it. The caller still reports the size of the pack, as it does for `Algorithm::Lookup`.
+  
+  Check both traversal algorithms against empty packs and V1 and V2 indices written by Git.
+
+### Performance
+
+- <csr-id-3c6c70d532d9f7523761446c1215f131254408ba/> reuse decoded bases across delta lookups
+  <!-- agent -->
+  Reachable-object listings spend much of the tree walk inflating the
+  same delta bases. Consult the cache for full base entries and retain
+  both full bases and reconstructed intermediate deltas as the chain is
+  applied, so later lookups can resume from those bytes.
+  
+  Keep the compressed size for every cached entry. A direct cache hit
+  reports the reconstructed object's size rather than the size of the
+  delta instructions.
+  
+  A regression test warms the cache with a two-link chain, then compares
+  cache hits for its intermediate and full bases against cold decodes.
+  The `gix-pack` and `gix-odb` test suites pass.
+- <csr-id-1a7a102d8be39e78b86b6a3517f910f05dd45f6b/> avoid quadratic lookups when completing thin packs
+  `LookupRefDeltaObjectsIter` completes thin packs while they are streamed,
+  for instance in `Bundle::write_to_directory()` when fetching. It inserts
+  each base found externally in front of its first resolved `REF_DELTA`,
+  turns references to inserted bases into `OFS_DELTA`s, and adjusts the
+  offsets of everything that follows. For that it records a `Change` for each
+  inserted base and for each entry whose header size changed, and it used this
+  list in two ways that took time proportional to its length:
+  
+  - Each `REF_DELTA` searched it in reverse for an inserted base with the same
+    id. The first reference to a base scans the whole list, which is quadratic
+    in the number of inserted bases.
+  - Each `OFS_DELTA` whose base didn't change in size itself summed up the
+    size changes of all `Change`s recorded behind its base.
+  
+  Now inserted bases are found through a `HashMap` from their id to their
+  shifted pack offset, and each `Change` stores the sum of the size changes
+  recorded before it, so the size change since any `Change` is a single
+  subtraction. A `Change` also shrinks from up to 64 bytes to 24 as it doesn't
+  need an id anymore.
+  
+  ### Fixes
+  
+  - `OFS_DELTA` distances were only adjusted while the sum of all size changes
+    wasn't zero. Size changes can cancel each other out though, for example if
+    an inserted base takes 19 bytes and turning its `REF_DELTA` into an
+    `OFS_DELTA` saves 19 bytes. An `OFS_DELTA` seen while the sum is zero kept
+    its distance even if its base had moved, which made valid thin packs fail
+    to index, for instance with `Corrupt delta data: delta base size does not
+    match base object size`. Distances are now adjusted once any `Change` was
+    recorded.
+  - A `Change` that only tracked a header size used the null id of the
+    shortest enabled hash kind as a sentinel. A `REF_DELTA` to that id could
+    point to an unrelated entry instead of having its base looked up.
+  
+  ### Benchmark
+  
+  In these synthetic thin packs each `REF_DELTA` draws from a pool of
+  external bases; only the distinct bases drawn are inserted. Each
+  `OFS_DELTA` points to one of the 10 preceding entries. Bases have 200 to
+  400 bytes and are deflated with
+  `Compression::BEST_SPEED`. The first timing covers only this iterator over
+  already parsed entries, the second one all of `Bundle::write_to_directory()`
+  with an in-memory object lookup. Each value is the median of at least three
+  alternating `--release` rounds of five or more runs each, measured on arm64
+  macOS, and both versions wrote byte-identical packs and indices.
+  
+  | pool size | `REF_DELTA` | `OFS_DELTA` | iterator alone            | `write_to_directory()`    |
+  | -----: | ----------: | ----------: | :------------------------ | :------------------------ |
+  | 100    | 200         | 914         | 0.70 ms -> 0.70 ms        | 3.7 ms -> 3.6 ms          |
+  | 1,000  | 2,068       | 8,943       | 9.1 ms -> 6.7 ms (1.4x)   | 27.2 ms -> 24.1 ms (1.1x) |
+  | 5,000  | 10,202      | 45,001      | 107 ms -> 33.4 ms (3.2x)  | 189 ms -> 110 ms (1.7x)   |
+  | 10,000 | 20,478      | 89,888      | 382 ms -> 68.1 ms (5.6x)  | 577 ms -> 241 ms (2.4x)   |
+  | 20,000 | 42,049      | 84,025      | 1482 ms -> 136 ms (10.9x) | 1746 ms -> 358 ms (4.9x)  |
+  | 40,000 | 71,760      | 144,181     | 4248 ms -> 257 ms (16.5x) | 4746 ms -> 637 ms (7.4x)  |
+  
+  With SHA-256 and a pool of 10,000 bases, the iterator went from 268 ms to
+  68.2 ms and `write_to_directory()` from 439 ms to 235 ms. Deflating the
+  inserted bases now dominates the iterator time.
+- <csr-id-3ebf30bad4037c7babb852afb6e76a87980eaf8c/> bisect when pack-index interpolation keys tie
+  <!-- agent -->
+  Codex review found that a bucket with identical interpolation keys can
+  take eight one-entry prediction steps before bisection. Narrow the
+  range using the full comparison, then bisect when the current key
+  equals the query key. V1, V2, and multi-pack indexes share this search.
+  
+  A test over 300 equal-key IDs fails before the fix and passes with no
+  more than ten probes per lookup. Focused index tests passed under SHA-1
+  and SHA-256 fixtures.
+  
+  Across seven paired arm64 release runs, 100,000 clustered hits improved
+  from 175.02 to 159.49 ns per lookup, with matching positions and peak RSS
+  within 0.02 MiB. In a separate comparison against the original bisection
+  implementation, 225,000 shuffled real-index hits took 145.10 to 59.42 ns
+  in V2 and 162.08 to 66.61 ns in a multi-pack index. Checksums matched.
+- <csr-id-b8b50d6b50c06d239fd01d5fc9151d4acb5ad05f/> predict object positions in pack index lookups
+  Checking for a packed object can cost a dozen dependent reads: each
+  bisection of a large fan-out bucket probes another object ID, often on a
+  different cache line. Abbreviating an ID incurs the same search.
+  
+  For uniformly distributed hashes, the distance between two keys predicts
+  the number of entries between them. Use the four bytes after the fan-out
+  byte as the key. Predict a position with one multiplication and a shift,
+  clamp it to the surviving range, and remove entries only according to the
+  actual comparison. Bisect when at most eight entries remain or after eight
+  predictions, so skewed buckets still take logarithmically many probes.
+  
+  Share the search across V1, V2 and multi-pack indices. Compare the first
+  eight bytes as a big-endian integer, consulting the full ID or longer
+  prefix only on a tie. For short prefixes, ignore bytes beyond the prefix
+  in both operands, including when deserialization left those bytes set.
+  
+  ### Warm lookups on an Apple M4 Pro
+  
+  Median nanoseconds per call over seven alternating `--release` runs with
+  thin LTO; each run took the best of three passes. A snapshot of a clone of
+  this repository supplied 221,893 packed IDs and a 223,274-entry multi-pack
+  index. Hits visit every ID in shuffled order; result checksums matched.
+  
+  | Operation | Before | After |
+  |---|---:|---:|
+  | V2 `lookup()`, hits | 107.1 | 38.8 |
+  | V2 `lookup_prefix()`, seven hex digits, hits | 116.9 | 43.5 |
+  | Multi-pack `lookup()`, hits | 104.2 | 38.1 |
+  | `gix-odb` `exists()`, hits | 112.6 | 41.3 |
+  | `gix-odb` `try_header()`, hits | 347.1 | 272.3 |
+  
+  For a one-object V2 index the setup costs more than it saves: in a
+  separate five-run comparison, exact hits took 3.9 ns instead of 2.6 ns
+  and misses took 2.3 ns instead of 0.8 ns. Predictions also cost extra when
+  the keys carry no information: with 100,000 synthetic IDs sharing the
+  first eight bytes, alternating hits and misses took 192.4 ns instead of
+  162.4 ns per call.
+
+### Changed (BREAKING)
+
+- <csr-id-029c9f53230a2dd5ca0bef19026971a6fa7f1c9f/> accept cancellation when hashing rewritten packs
+  <!-- agent -->
+  A thin pack can finish downloading before its rewritten contents are
+  hashed. Poll the caller's cancellation predicate during that second
+  pass so cancellation reaches the caller before indexing starts.
+  
+  Pass a predicate to `EntriesToBytesIter::new`. Use `|| false` when
+  cancellation is unnecessary.
+- <csr-id-fea4fb11f1a30524c1b1d68107b49c0bc2f5a6c5/> accept cancellation predicates in pack operations
+  <!-- agent -->
+  Allow callers of pack readers, traversals, writers and the object
+  database verifier to provide the cancellation check. Scoped workers
+  borrow a shareable predicate. The eager reader can own its predicate,
+  so callers can cancel a single receive without process-global state.
+  
+  Stop sibling traversal after checksum verification fails, using a
+  private flag instead of writing through the caller's interrupt input.
+  Adapt CLI entry points, integration tests, and fuzz targets to the
+  new API. The checksum test also exercises a non-Sync predicate where
+  the check runs on the calling thread.
+- <csr-id-a02e750e6e8062990ecf7d105b4e5232cbb47e51/> bind delta cache keys to open packs
+  Intentionally not using gix-parallel to avoid the AtomicU32 there,
+  to keep it simple at what I think won't be a performance issue even
+  in single-threaded mode.
+  
+  Put `cache::Id` in to all places that need it for some stronger typing.
+  
+  <!-- agent -->
+  Git evicts a closed pack's delta entries so a reused allocation address
+  cannot return a stale result. Gitoxide's cache was keyed by a path-derived
+  or object-store slot ID that can likewise be used when a pack is reopened
+  or replaced. Pack locations still use store IDs, while decoding now uses
+  a process-local key assigned on open and never recycled.
+  
+  Custom `DecodeEntry` implementations must treat the incoming pack key as
+  opaque. Decoding falls back to uncached reads if the key space is exhausted.
+  
+  The integration regression records the keys used while decoding a valid
+  fixture delta and fails before the change. The `gix-pack` and `gix-odb`
+  suites, Rust 1.95, WASM, and the small CLI configuration passed. The
+  pinned Git snapshot's `verify-pack` confirmed the fixture delta.
+
+### New Features (BREAKING)
+
+- <csr-id-466c0c693683430b953780d3e75e0467acb69c86/> sync staged packs and indexes before publication
+  <!-- agent -->
+  Let callers select separate synchronization methods for pack data and
+  metadata, as Git does in `pack-write.c`. Sync the staged files after
+  their contents and lengths are final and before acquiring the keep
+  marker. Cover both immediate and prepared publication.
+  
+  Pack writer option literals now provide `pack_sync_method` and
+  `index_sync_method`. Existing repository and CLI callers leave both
+  unset until they apply their resolved policy.
+- <csr-id-4fc7ba2b5a0892878fb57d5d4c52138ec2bb8a22/> limit pack entry and reconstructed object sizes
+  <!-- agent -->
+  A pack can advertise and produce an oversized object. Check explicit
+  entry and object limits before reserving, then inflate into the fitting
+  buffer and validate the stream. Apply each delta in turn so the decoder
+  retains one instruction buffer regardless of chain length.
+  
+  Use the same limits for tree traversal, indexed lookup, multi-pack
+  verification, and ingestion. Preserve exact indexed ranges and accept
+  filtered offsets as upper bounds. The data-file fuzzer configures 1 MiB
+  limits for both entries and objects, including reconstructed bases.
+  
+  The new bundle-writing option and low-level index-writing argument
+  require adaptations from exhaustive callers. Both limits default to
+  `None`. The pack suite passes with both zlib backends and `gix` builds
+  with these API changes alone.
+- <csr-id-e4060970350d767f45c55ce20108e9300f287f23/> stage bundles for guarded publication
+  Looked at the new API carefully, and I like it. It does as advertised
+  and tests all important aspects. Particularly nice is that publishing
+  the files can be retried any amount of times.
+  
+  Sharedrepository settings are supported as well, even though it might
+  be less important on the server.
+  
+  <!-- agent -->
+  Receive-side validation needs to inspect incoming objects before the
+  pack becomes visible in the object database. Reuse the streaming bundle
+  writer to prepare a pack and its index, then let the caller inspect the
+  staged bundle while it still owns the temporary files.
+  
+  Publication acquires the destination `.keep` exclusively before
+  installing either file. Return an owned guard so the caller can keep the
+  marker through ref updates and release it afterward. Discard staging on
+  contention and allow a retry to reuse the pack after an index write
+  failure. Preserve the direct bundle writers' `index-pack` behavior.
+  
+  Verify empty pack trailers and keep read-ahead bytes out of staged
+  bundles so the published data matches the verified pack checksum.
+  
+  This prepares the pack-publication boundary for native `receive-pack`
+  quarantine, tracked against `git/git` commit
+  `b07099fff9401316b0e55c43f8dde46ddf0e7423`.
+  
+  Validated the pack and object-store suites, blocking fetch tests,
+  Clippy, Rust 1.95, and Windows and WASM builds.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-c455d848fb4879bf359baf24e43a9990d2726a89/> validate pack index offsets when read
+  This is mostly a rubber-stamp, after directing it towards delaying the offset table
+  check which is linear. Now it's done before writing.
+  
+  <!-- agent -->
+  Opening a v2 pack index scanned every entry before the object database
+  could look up a single object. Follow Git's lookup path by checking the
+  fan-out and table layout at open, then bounding each large-offset
+  reference against its table when used. Explicit integrity verification
+  still checks the complete table.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 35 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 16 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Use portable creation permissions for locks, packed refs and objects ([`fc9dd36`](https://github.com/GitoxideLabs/gitoxide/commit/fc9dd3651e6130313936822d5dd063a6c84515d2))
+  - Sync staged packs and indexes before publication ([`466c0c6`](https://github.com/GitoxideLabs/gitoxide/commit/466c0c693683430b953780d3e75e0467acb69c86))
+  - Merge pull request #3437 from EliahKagan/codex/gix-pack-consumed ([`5773455`](https://github.com/GitoxideLabs/gitoxide/commit/57734557fd9d79514af802dfcaba749cea40d386))
+  - Test the compressed byte count returned by `decompress_entry()` ([`aab8a6e`](https://github.com/GitoxideLabs/gitoxide/commit/aab8a6ef59cf4ce68c86ca7a1175749ddaa9fd12))
+  - Merge pull request #3378 from EliahKagan/copilot/run-ci/ci-document-features-docs ([`1eaf16a`](https://github.com/GitoxideLabs/gitoxide/commit/1eaf16a318cb300cbbea6d510b08510ed938d721))
+  - Gate `bundle::write` on `not(target_arch = "wasm32")` ([`bf4fc72`](https://github.com/GitoxideLabs/gitoxide/commit/bf4fc72efea43db6f89c3fa7a904181ec6a82152))
+  - Merge pull request #3362 from GitoxideLabs/sirocco-default ([`a9fe42d`](https://github.com/GitoxideLabs/gitoxide/commit/a9fe42d1a270bbe1cf42b2520e64b9ef659911af))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Reuse decoded bases across delta lookups ([`3c6c70d`](https://github.com/GitoxideLabs/gitoxide/commit/3c6c70d532d9f7523761446c1215f131254408ba))
+  - Avoid quadratic lookups when completing thin packs ([`1a7a102`](https://github.com/GitoxideLabs/gitoxide/commit/1a7a102d8be39e78b86b6a3517f910f05dd45f6b))
+  - Bisect when pack-index interpolation keys tie ([`3ebf30b`](https://github.com/GitoxideLabs/gitoxide/commit/3ebf30bad4037c7babb852afb6e76a87980eaf8c))
+  - Predict object positions in pack index lookups ([`b8b50d6`](https://github.com/GitoxideLabs/gitoxide/commit/b8b50d6b50c06d239fd01d5fc9151d4acb5ad05f))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Review ([`e15b07a`](https://github.com/GitoxideLabs/gitoxide/commit/e15b07afaeff7c24de1a99de322554022b8e097a))
+  - Adjust `OFS_DELTA` offsets when thin-pack shifts cancel to zero ([`05b5009`](https://github.com/GitoxideLabs/gitoxide/commit/05b50099aa3005f105f5929da9cc128e0efb30d4))
+  - Stop the pack writer after the first error ([`0387165`](https://github.com/GitoxideLabs/gitoxide/commit/038716537dcdce99bd18b0c623b23bdc45666e8e))
+  - Accept cancellation when hashing rewritten packs ([`029c9f5`](https://github.com/GitoxideLabs/gitoxide/commit/029c9f53230a2dd5ca0bef19026971a6fa7f1c9f))
+  - Write pack data when eager indexing has a base lookup ([`97306b5`](https://github.com/GitoxideLabs/gitoxide/commit/97306b58b1b0459c3b61819dc761618e66761c2e))
+  - Handle empty packs in delta-tree traversal statistics ([`f1aec50`](https://github.com/GitoxideLabs/gitoxide/commit/f1aec50c11c1f4ad8e67bd3b30512078d0cbc5ee))
+  - Review ([`c05595e`](https://github.com/GitoxideLabs/gitoxide/commit/c05595ef92bb9c26b92e2a59a87d7b45df7e7b2a))
+  - Merge pull request #2853 from GitoxideLabs/odb-parallelism ([`9fd2e0d`](https://github.com/GitoxideLabs/gitoxide/commit/9fd2e0d934d4e38eb26c27fc2b14f18768aa7be8))
+  - Merge pull request #3274 from GitoxideLabs/fix-fuxx ([`f9b2c54`](https://github.com/GitoxideLabs/gitoxide/commit/f9b2c547f40390dbe4aab241765b56173cdb21b7))
+  - Limit pack entry and reconstructed object sizes ([`4fc7ba2`](https://github.com/GitoxideLabs/gitoxide/commit/4fc7ba2b5a0892878fb57d5d4c52138ec2bb8a22))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Accept cancellation predicates in pack operations ([`fea4fb1`](https://github.com/GitoxideLabs/gitoxide/commit/fea4fb11f1a30524c1b1d68107b49c0bc2f5a6c5))
+  - Merge pull request #3245 from GitoxideLabs/rust-1.100-alloc ([`82621c6`](https://github.com/GitoxideLabs/gitoxide/commit/82621c6fee3b2fb89c38e5af5859d2c5cd2cf4ac))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Stage bundles for guarded publication ([`e406097`](https://github.com/GitoxideLabs/gitoxide/commit/e4060970350d767f45c55ce20108e9300f287f23))
+  - Bind delta cache keys to open packs ([`a02e750`](https://github.com/GitoxideLabs/gitoxide/commit/a02e750e6e8062990ecf7d105b4e5232cbb47e51))
+  - Merge pull request #3240 from GitoxideLabs/validate-pack-offsets-on-lookup ([`5f8e26f`](https://github.com/GitoxideLabs/gitoxide/commit/5f8e26f31a49b393e4357eb5109bf8d2ac196d8a))
+  - Validate pack index offsets when read ([`c455d84`](https://github.com/GitoxideLabs/gitoxide/commit/c455d848fb4879bf359baf24e43a9990d2726a89))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.78.0 (2026-11-22)
 
 ### Bug Fixes
@@ -73,7 +423,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 18 commits contributed to the release.
+- 19 commits contributed to the release.
 - 31 days passed between releases.
 - 2 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3199](https://github.com/GitoxideLabs/gitoxide/issues/3199)
@@ -87,6 +437,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3199](https://github.com/GitoxideLabs/gitoxide/issues/3199)**
   - Allow more metadata for packs with small objects ([`1f5043e`](https://github.com/GitoxideLabs/gitoxide/commit/1f5043e117322785095a5d4b2fdc988365a4b7b5))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3028 from GitoxideLabs/repo-sharing-permissions ([`a77e8d4`](https://github.com/GitoxideLabs/gitoxide/commit/a77e8d4170486d8c098faa58ab0774b1eb2a2e85))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))

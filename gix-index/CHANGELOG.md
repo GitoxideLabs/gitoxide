@@ -5,6 +5,309 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.60.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-4547bc17bd976be6865b20a40f67b9ddd80c09bf/> add `PathList` for compact sequential and ordered path lookup
+  <!-- agent -->
+  GitButler keeps notifications and status active for large checkouts.
+  Both consumers retain sorted paths, but one needs lower-bound lookups
+  and the other needs to walk every entry in order, including duplicates.
+  
+  Restart prefix compression every 16 entries so both operations can use
+  the same immutable storage without changing `gix_index::State`. Reuse
+  the variable-length encoding of the untracked cache for long prefixes.
+- <csr-id-752373ae8bbf36503f1d1a5bd6a3db34abf99ea8/> add `State::file_directory_conflict()`
+  <!-- agent -->
+  Discard needs to identify when an indexed path conflicts with restoring
+  another path as a file. Put the lookup in `gix-index` so callers can
+  report both paths without duplicating the component-boundary checks.
+  
+  Look for indexed ancestors and descendants using literal paths across
+  all stages. Recognize stored sparse directory entries without expanding
+  them, and leave worktree aliases and conflict handling to the caller.
+- <csr-id-154f070d877a73a9954abd40789deba61e3794fc/> detect paths that overlap collapsed sparse directories
+  <!-- agent -->
+  A sparse index stores a collapsed subtree as a single directory entry.
+  Exact lookups miss omitted descendants, so a discard can mistake a
+  tracked path for an untracked addition or insert an entry that overlaps
+  the collapsed directory.
+  
+  Add `State::path_overlapping_sparse_directory()` to find the first
+  selected path at, above, or below a collapsed directory. Support ASCII
+  case folding and Unicode precomposition so callers can account for
+  worktree path aliases before modifying the index.
+- <csr-id-42626fb0d38824157a75326fb78446aefe19e843/> decode indexes from an open file
+  <!-- agent -->
+  Expose `File::from_file` so callers can decode an index from the same
+  handle they used to obtain its metadata, without reopening a path that
+  may now name a replacement. Keep the path for locating the shared
+  index when decoding a split index.
+  
+  Have `File::at` open the file and delegate to the same decoder so both
+  entry points retain the existing checksum and split-index handling.
+
+### Bug Fixes
+
+- <csr-id-a9f158e9cab49b5bc06c0b9d6ad687a5df626bf3/> locate the `EOIE` extension in SHA-256 indexes
+  <!-- agent -->
+  With both hash algorithms enabled, using the shortest possible digest
+  placed the start of the extension twelve bytes too late. Entry decoding
+  then silently skipped the offset table and fell back to one thread.
+  
+  Size the payload from the repository hash kind, just as the writer does.
+  Check that Git's V4 index exposes its offset table before reading entries.
+- <csr-id-4568557d7ce9794fdd6ef75cafe46e1c39e26159/> validate the index header before checking the checksum
+  <!-- agent -->
+  Readers can encounter a truncated index while refreshing a checkout.
+  Validate the header and minimum trailer size before locating the
+  checksum. A corrupt existing index still returns an error when the
+  caller would otherwise use an empty index for a missing file.
+  
+  Cover truncated SHA-1 and SHA-256 indexes with checksum verification
+  enabled and disabled.
+- <csr-id-f5174dcc37b82b5a2e2ce60c9a7a9abada752e9b/> keep racy worktree edits visible after discard
+  <!-- agent -->
+  A same-size worktree edit can still match its cached stat data. Git
+  checks the file's contents when its cached mtime is at or after the
+  index timestamp. Discarding a different path rewrites the index and
+  can advance that timestamp past the edit, making the stale stat data
+  look trustworthy.
+  
+  Share racy stat invalidation between metadata reuse and discard.
+  `State::invalidate_racy_stat()` uses the old index timestamp to zero
+  cached sizes and clear `UPTODATE` on racy stage-zero files and symlinks
+  before checkout records fresh stats. A smudged size of zero can match
+  a truncated worktree file, so `gix-status` checks contents when the
+  cached size and blob ID disagree on whether the blob is empty.
+  
+  The discard regression compares `git diff-files` before and after the
+  rewrite with fixed timestamps. It covers a same-size edit, a
+  truncation, and the fresh stat size recorded for the restored entry.
+- <csr-id-b231520249ba5c84ceaa0aad1512515fd3f3599a/> allow index writes beyond 4 GiB
+  <!-- agent -->
+  The index writer used a `u32` counter for the entire stream. That
+  rejected large indexes even though the `EOIE` offset is optional and
+  extension length fields describe individual payloads.
+  
+  Count bytes and compute offsets in `u64`. Keep the `u32` payload length
+  checks and omit `EOIE` when the end-of-entries offset is too large to
+  encode. A representable offset still allows `EOIE` when the extensions
+  bring the total index size past 4 GiB.
+  
+  Test the counter and both sides of the `EOIE` offset limit with seeded
+  counts. The `gix-index` suite passes with SHA-1 and SHA-256 fixtures.
+- <csr-id-493f7e5be50fb56a608c56c0798175344f97db0a/> consume padding after long V2 and V3 entry paths
+  The `0xfff` name-length sentinel changes how to find the end of a path,
+  not how to find the next entry. Consuming only the first NUL left the
+  reader inside the padding unless the entry needed just one byte.
+  
+  Resolve the path length first, then skip the full entry-relative padding
+  for both length encodings. V4 paths remain prefix-compressed and unpadded.
+  Test against Git-generated indexes at the sentinel and across all eight
+  alignment classes, including entries with extended flags.
+
+### Performance
+
+- <csr-id-582ef6f93b18a2274f49d33e84e835ddb6a58a69/> defer full case-insensitive file hashing until a nested lookup
+  <!-- agent -->
+  Status used to hash every indexed filename even when it never queried
+  one. Build neither table up front. Index root files alongside directories
+  so a warm walk confined to the root can avoid the full file table.
+  Skip repeated parent checks for adjacent entries in the sorted index.
+  Store positions rather than references to keep the lazy lookup covariant
+  over the index lifetime.
+  
+  On git-million, median warm status fell from 463.5 to 412.7 ms (-11%)
+  and tracked-only status from 347.4 to 299.7 ms (-14%). Porcelain output
+  agreed with Git in every benchmark variant.
+  
+  To separate the two optimizations, compare WebKit's 417,002-entry index
+  with eager hashing and with just the adjacent-parent shortcut. These are
+  release medians in ms over 15 runs with fresh lookups, excluding index
+  decoding, not end-to-end status timings.
+  
+  | Workload                         | Eager | Parent skip only | This change |
+  | -------------------------------- | ----: | ---------------: | ----------: |
+  | Prepare without querying         |  45.9 |             31.4 |        ~0.0 |
+  | Root file and directory probes   |  45.6 |             31.5 |         6.0 |
+  | Add one nested file miss         |  45.3 |             31.7 |        33.0 |
+  | Both probes per indexed file     | 106.5 |             91.4 |        95.5 |
+  
+  Even a nested miss triggers the full file table. When both tables are
+  needed, two passes cost 4.1 ms more on the exhaustive workload than the
+  parent shortcut alone, though still 11 ms less than eager hashing.
+- <csr-id-ad8cb8f00e140c0b8060c25bbad1d936b795d729/> buffer writes before hashing and write entry headers at once
+  Rewriting the index, including a stat refresh during `status`, submitted
+  almost every field of every entry separately to the hashing writer.
+  `File::write()` buffered the lock file, but only *after* hashing; callers
+  of `File::write_to()` with a plain file also paid for the tiny syscalls.
+  
+  Collect the big-endian fixed fields of an entry on the stack and pass
+  `State::write_to()` a concrete 64 KiB `BufWriter` above the hash or output
+  writer. A 200k-entry SHA-1 index (20.8 MB) now takes 319 calls to an
+  unbuffered sink instead of 3,000,004. Large paths can bypass the buffer.
+  Forward `CountBytes::write_all()` rather than reentering `write()` for
+  each field. Count removals while selecting the index version; extended
+  flags on removed entries still require V3, as before.
+  
+  ### Output and errors
+  
+  Successful writes preserve the bytes, version and checksum. Drain the
+  last bytes only on success, without calling `flush()` on the destination.
+  Take the buffer apart rather than letting `BufWriter::drop()` retry a
+  failed write, which could send the rest of the chunk after an error.
+  
+  - Write boundaries and error timing change: the trailer is submitted
+    separately and is not part of the hashed data. `File::write()` could
+    previously submit the last body bytes and trailer together.
+  - A final drain error in `File::write()` now has the `Could not write
+    index` context instead of `Could not flush buffered index data`. A
+    stalled writer still reports `WriteZero`; the standard library's
+    diagnostic may differ while draining a buffer.
+  - Reject a `write_all()` that would overflow a counted 32-bit offset
+    before submitting that slice, not after the sink accepts some of it.
+    Output on error is not transactional; `File::write()` still commits
+    the lock file and updates in-memory metadata only on success.
+  
+  ### Measurements
+  
+  Medians of seven alternating `--release` runs on Apple silicon, SHA-1
+  unless indicated. These are warm index writes, not full `status` times.
+  
+  | Workload | Before | After |
+  | --- | ---: | ---: |
+  | `File::write()`, 200k entries | 39.0 ms | 16.4 ms |
+  | Same, V3 extended flags | 39.4 ms | 15.8 ms |
+  | Same, V2 with `skip_hash` | 20.8 ms | 7.3 ms |
+  | `File::write()`, 200k, SHA-256 | 35.6 ms | 16.6 ms |
+  | Same, with `skip_hash` | 22.2 ms | 6.7 ms |
+  | `File::write_to()`, 200k, reused `Vec` | 34.1 ms | 12.0 ms |
+  | Same, with `skip_hash` | 17.3 ms | 2.8 ms |
+  | `File::write_to()`, 200k, 64 KiB `BufWriter<File>` | 38.9 ms | 16.6 ms |
+  | `File::write_to()`, 50k, raw `File` | 1170 ms | 3.85 ms |
+  | `File::write_to()`, 10 entries, reused `Vec` | 1.67 µs | 0.68 µs |
+  
+  An empty index also allocates the 64 KiB buffer: 78 → 145 ns into a
+  reused `Vec`. For tiny `File::write()` calls, acquiring and committing
+  the lock dominates.
+
+### New Features (BREAKING)
+
+- <csr-id-fbd95797917909c5876982897ea056846b361c3f/> support synchronization of index writes
+  <!-- agent -->
+  Let callers pass `sync_method` to `File::write()` to sync the index lock
+  file before publication, as Git does in `read-cache.c`. Pass `None` to
+  keep the previous behavior.
+  
+  Like sharing permissions, this is a policy of the write, not part of a
+  cached index. Keep it separate from the serialization options used by
+  `write_to()`, whose destination need not be a file.
+- <csr-id-7972027246ec8277bb7e96652a846e4d6d889127/> choose lazy or eager case-insensitive lookup construction
+  <!-- agent -->
+  A notification-scoped status refresh may query just one path, while an
+  unrestricted walk usually visits every tracked directory. Keep sparse
+  probes cheap without making exhaustive walks pay for those probes and
+  two separate passes over the index.
+  
+  Pass `accelerate::Mode::Lazy` or `Eager` to `State::prepare_icase_backing()`.
+  `AccelerateLookup::prepare_all()` finishes a lazy lookup without rebuilding
+  existing tables. When both are missing, build them together and reuse the
+  FNV state of the slash-terminated parent prefix across adjacent files.
+  Use `gix_parallel::OnceCell` to share tables between workers in parallel
+  builds and avoid synchronized initialization in serial builds.
+  
+  In `gix-status`, `DirwalkContext::ignore_case_index_lookup` now pairs the
+  borrowed lookup with the walk's mode. For unrestricted status, prepare it
+  in the walk worker so tracked checks can run concurrently. Keep pathspec
+  walks lazy. Share one lookup across notification inventory fingerprinting,
+  rechecks and rediscovery for each borrowed index.
+  
+  WebKit at `6322a8384e74`: 417,002 files and 21,459 directories. Release
+  medians of 17 interleaved runs with fresh lookups on a decoded index.
+  These measure lookup costs, not end-to-end status latency.
+  
+  | Workload                       | Before    | Lazy      | Eager    |
+  | ------------------------------ | --------: | --------: | -------: |
+  | Build both tables              | 32.60 ms  |         — | 17.14 ms |
+  | One nested tracked file        |  1.79 µs  |  1.54 µs  |        — |
+  | 20 scattered files             | 64.83 µs  | 63.67 µs  |        — |
+  | Directory-only sweep           |  7.96 ms  |  8.20 ms  |        — |
+  | Both lookups for every path    | 101.40 ms | 88.94 ms  | 86.25 ms |
+  
+  Eager construction took 47% less time and the full sweep took 15% less.
+  The lazy directory-only sweep regressed by 3%. Both lookup results for
+  every path matched the previous implementation in the eager comparison.
+  
+  Two optimized serial passes took 20.18 ms to build both tables. Concurrent
+  passes took 14.30 ms with `gix_parallel::join()` and 14.12 ms with a shared
+  two-worker pool from `79bea33d43`. Keep the single pass rather than consume
+  extra workers for another 3 ms before status has a shared worker budget.
+  
+  Checked serial and parallel lookups, SHA-1 and SHA-256 index fixtures,
+  directory walks, status, notifications and monitor refreshes. Workspace
+  check, targeted Clippy and formatting passed.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 40 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 13 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Support synchronization of index writes ([`fbd9579`](https://github.com/GitoxideLabs/gitoxide/commit/fbd95797917909c5876982897ea056846b361c3f))
+  - Merge pull request #3436 from krlvi/fix-config-flush ([`08d70db`](https://github.com/GitoxideLabs/gitoxide/commit/08d70db7730e3424fed44ea52744a446133bd4d5))
+  - Merge pull request #3435 from EliahKagan/codex/split-index-mode ([`5be9c57`](https://github.com/GitoxideLabs/gitoxide/commit/5be9c57fa7dbdeaf33ad92ce0f208cb44c949bfe))
+  - Test split-index entry replacements in `gix-index` ([`8af86b8`](https://github.com/GitoxideLabs/gitoxide/commit/8af86b806895f14821ab2aa495ab4907236b95a1))
+  - Merge pull request #3381 from GitoxideLabs/gix-index-improvements ([`97af4a7`](https://github.com/GitoxideLabs/gitoxide/commit/97af4a7160c52596588a880161b07ead194f67fb))
+  - Choose lazy or eager case-insensitive lookup construction ([`7972027`](https://github.com/GitoxideLabs/gitoxide/commit/7972027246ec8277bb7e96652a846e4d6d889127))
+  - Defer full case-insensitive file hashing until a nested lookup ([`582ef6f`](https://github.com/GitoxideLabs/gitoxide/commit/582ef6f93b18a2274f49d33e84e835ddb6a58a69))
+  - Merge pull request #3416 from GitoxideLabs/index-memory ([`0e8853a`](https://github.com/GitoxideLabs/gitoxide/commit/0e8853a5a61cf70f0323585f6d6a9cf2a199a324))
+  - Benchmark common index state operations ([`2b8c04a`](https://github.com/GitoxideLabs/gitoxide/commit/2b8c04a0e1c6cde2d0a25604a207191292beb3af))
+  - Merge pull request #3396 from GitoxideLabs/core-usenanosec ([`4fc1def`](https://github.com/GitoxideLabs/gitoxide/commit/4fc1def132e495f504f7ee44c7a41e5483468a74))
+  - Merge pull request #3400 from GitoxideLabs/worktree-notification-batching ([`20e23e8`](https://github.com/GitoxideLabs/gitoxide/commit/20e23e8a7f85d604fd43f307c2907e7e6c2d1846))
+  - Add `PathList` for compact sequential and ordered path lookup ([`4547bc1`](https://github.com/GitoxideLabs/gitoxide/commit/4547bc17bd976be6865b20a40f67b9ddd80c09bf))
+  - Merge pull request #3375 from GitoxideLabs/tmp/zed-blame-status-streaming ([`cac542e`](https://github.com/GitoxideLabs/gitoxide/commit/cac542efa4845b47c3c72d5d725eec069eb840e8))
+  - Locate the `EOIE` extension in SHA-256 indexes ([`a9f158e`](https://github.com/GitoxideLabs/gitoxide/commit/a9f158e9cab49b5bc06c0b9d6ad687a5df626bf3))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Validate the index header before checking the checksum ([`4568557`](https://github.com/GitoxideLabs/gitoxide/commit/4568557d7ce9794fdd6ef75cafe46e1c39e26159))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Update dependencies ([`ff70660`](https://github.com/GitoxideLabs/gitoxide/commit/ff70660df6cd4a2ef925f84fe3ede4cdbe55b5bf))
+  - Merge pull request #3314 from GitoxideLabs/supersede-3287 ([`d66464e`](https://github.com/GitoxideLabs/gitoxide/commit/d66464e8fd8a7d53b361622e1e810b41b990fcd6))
+  - Add `State::file_directory_conflict()` ([`752373a`](https://github.com/GitoxideLabs/gitoxide/commit/752373ae8bbf36503f1d1a5bd6a3db34abf99ea8))
+  - Fix(gix-index)~: preserve resolve-undo records when writing the index ([`dda8958`](https://github.com/GitoxideLabs/gitoxide/commit/dda8958cb012445c61b723c5539995c138ca8106))
+  - Keep racy worktree edits visible after discard ([`f5174dc`](https://github.com/GitoxideLabs/gitoxide/commit/f5174dcc37b82b5a2e2ce60c9a7a9abada752e9b))
+  - Detect paths that overlap collapsed sparse directories ([`154f070`](https://github.com/GitoxideLabs/gitoxide/commit/154f070d877a73a9954abd40789deba61e3794fc))
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Allow index writes beyond 4 GiB ([`b231520`](https://github.com/GitoxideLabs/gitoxide/commit/b231520249ba5c84ceaa0aad1512515fd3f3599a))
+  - Review ([`f66de18`](https://github.com/GitoxideLabs/gitoxide/commit/f66de18cd4a2203c9bb6a1a19c81b2d26d59656d))
+  - Buffer writes before hashing and write entry headers at once ([`ad8cb8f`](https://github.com/GitoxideLabs/gitoxide/commit/ad8cb8f00e140c0b8060c25bbad1d936b795d729))
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Review ([`60019fb`](https://github.com/GitoxideLabs/gitoxide/commit/60019fba833e1b309e37f8ee37370945d9c196fe))
+  - Consume padding after long V2 and V3 entry paths ([`493f7e5`](https://github.com/GitoxideLabs/gitoxide/commit/493f7e5be50fb56a608c56c0798175344f97db0a))
+  - Merge pull request #2853 from GitoxideLabs/odb-parallelism ([`9fd2e0d`](https://github.com/GitoxideLabs/gitoxide/commit/9fd2e0d934d4e38eb26c27fc2b14f18768aa7be8))
+  - Merge pull request #3249 from OlegStotsky/fix-vanished-loose-refs ([`c195542`](https://github.com/GitoxideLabs/gitoxide/commit/c195542db4029da599fe98abc59a679fa00e0979))
+  - Decode indexes from an open file ([`42626fb`](https://github.com/GitoxideLabs/gitoxide/commit/42626fb0d38824157a75326fb78446aefe19e843))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Merge pull request #3245 from GitoxideLabs/rust-1.100-alloc ([`82621c6`](https://github.com/GitoxideLabs/gitoxide/commit/82621c6fee3b2fb89c38e5af5859d2c5cd2cf4ac))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.59.0 (2026-11-22)
 
 ### Bug Fixes
@@ -71,7 +374,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 21 commits contributed to the release.
+- 22 commits contributed to the release.
 - 31 days passed between releases.
 - 3 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3111](https://github.com/GitoxideLabs/gitoxide/issues/3111)
@@ -85,6 +388,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3111](https://github.com/GitoxideLabs/gitoxide/issues/3111)**
   - Detect type changes from executable files ([`8a31888`](https://github.com/GitoxideLabs/gitoxide/commit/8a3188890fd6065654b1301d066588e10cb86228))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3028 from GitoxideLabs/repo-sharing-permissions ([`a77e8d4`](https://github.com/GitoxideLabs/gitoxide/commit/a77e8d4170486d8c098faa58ab0774b1eb2a2e85))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))

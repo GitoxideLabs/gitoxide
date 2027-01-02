@@ -69,7 +69,20 @@ enum Action {
         /// Execute one job from a saved plan.
         #[arg(long)]
         job: Option<String>,
-        /// Select a union of stages; overlapping selectors never repeat a task.
+        /// Select a union of stages. Overlapping selectors never repeat a task.
+        ///
+        /// The `housekeeping` stage checks `uses` references and requires `persist-credentials: false`
+        /// on `actions/checkout` steps in workflows and local composite actions. It scans tracked
+        /// and non-ignored untracked action manifests, including actions that no workflow calls.
+        ///
+        /// Pin external actions and reusable workflows to full commit OIDs. Housekeeping checks for
+        /// 40 or 64 hexadecimal digits offline. The two OSS-Fuzz actions in `.github/workflows/cifuzz.yml`
+        /// can track `master`. The OID rule exempts `docker://` images. A zizmor suppression leaves
+        /// the rule in effect.
+        ///
+        /// CI also matches pin lengths against the referenced repositories' object formats. With an
+        /// authenticated GitHub CLI, run the same check locally using
+        /// `cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- exec check-pin-lengths`.
         #[arg(long, value_delimiter = ',', default_value = "all", value_parser = catalog::STAGES)]
         stage: Vec<String>,
         #[arg(long)]

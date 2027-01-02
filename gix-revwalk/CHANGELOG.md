@@ -5,6 +5,86 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.40.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-6d3890dfe195d95d132fe5b31b6768c470c64fea/> share reachability painting for revision walks
+  <!-- agent -->
+  Counting exclusive commits and hiding ancestors both need to know when
+  only excluded history remains. Separate queues let equal timestamps and
+  late paint consume different amounts of Git’s five-commit lookahead.
+  
+  Give `paint::Queue` one ordering and cutoff policy. Use generation bounds
+  when reliable, preserve insertion order for equal dates, and allow an
+  exact walk without a commit-graph. Keep the choice of colors and parents
+  with callers and let `paint::Store` reuse metadata without reusing flags.
+  
+  Test the cutoff, equal priorities and additional paint through the public
+  queue API.
+
+### Performance
+
+- <csr-id-eb9ed5eb7d761b39bc8419ea81bb3100c783615a/> avoid repeat paint lookups in ahead/behind walks
+  <!-- agent -->
+  With corrected dates, the topological bound checks whether a shared
+  commit can be deferred. If the queue popped the commit immediately,
+  it looked up the same flags and parents again. Reuse the first lookup
+  without changing the order of deferred commits.
+  
+  Both symmetric differences and hidden ranges copy parent IDs directly
+  from the slice when returning a commit from `Queue::pop()`.
+- <csr-id-5dec6c2a04fd7f8c900fb5095476c917a3017023/> drop the dirty ID buffer on full resets
+  <!-- agent -->
+  A full reset cleared the dirty ID vector and kept its capacity.
+  Store the vector in an `Option` so crossing the sparse-tracking cutoff
+  drops the allocation. Sparse resets drain and reuse the vector. If a
+  reset is interrupted, the next reset scans the full map.
+  
+  Test that falling back releases the buffer and that the completed
+  full reset resumes tracking with zero capacity.
+- <csr-id-e0739a3e9aafa96e9fc8e59e5a34bba0a56a535c/> skip full commit-data resets for sparse traversals
+
+### Reverted (BREAKING)
+
+- <csr-id-1e0b31af44439acb957bad39a03775a0aadd309f/> drop `Graph::clear_commit_data`
+  <!-- agent -->
+  Use `Graph::reset_commit_data(drop)` to discard per-commit data between
+  traversals, or pass a consumer to receive the previous values. The
+  reset restores default values and can limit its work to commits whose
+  data was accessed mutably.
+  
+  Callers that need a custom replacement or mutate data through shared
+  references must manage that state explicitly.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 9 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 5 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3466 from GitoxideLabs/ahead-behind-perf ([`2332f04`](https://github.com/GitoxideLabs/gitoxide/commit/2332f04b9d2f419e7dee9e69fe253871d558f555))
+  - Avoid repeat paint lookups in ahead/behind walks ([`eb9ed5e`](https://github.com/GitoxideLabs/gitoxide/commit/eb9ed5eb7d761b39bc8419ea81bb3100c783615a))
+  - Share reachability painting for revision walks ([`6d3890d`](https://github.com/GitoxideLabs/gitoxide/commit/6d3890dfe195d95d132fe5b31b6768c470c64fea))
+  - Merge pull request #3265 from MarkBlum-Shopify/perf/pack-zlib-hashtable ([`8b8bb8b`](https://github.com/GitoxideLabs/gitoxide/commit/8b8bb8b2ad093351c48f4a3a28fd1de74e03c600))
+  - Drop `Graph::clear_commit_data` ([`1e0b31a`](https://github.com/GitoxideLabs/gitoxide/commit/1e0b31af44439acb957bad39a03775a0aadd309f))
+  - Drop the dirty ID buffer on full resets ([`5dec6c2`](https://github.com/GitoxideLabs/gitoxide/commit/5dec6c2a04fd7f8c900fb5095476c917a3017023))
+  - Skip full commit-data resets for sparse traversals ([`e0739a3`](https://github.com/GitoxideLabs/gitoxide/commit/e0739a3e9aafa96e9fc8e59e5a34bba0a56a535c))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.39.0 (2026-11-22)
 
 ### Changed (BREAKING)
@@ -35,7 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 8 commits contributed to the release.
+- 9 commits contributed to the release.
 - 31 days passed between releases.
 - 1 commit was understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -47,6 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3207 from GitoxideLabs/fix/gix-merge-0.23-correctness ([`3e89f3b`](https://github.com/GitoxideLabs/gitoxide/commit/3e89f3b56f88f7080d0b42e9619ae4b843ba8b5d))
   - Retain corrected dates for Git-compatible merge bases ([`cf3b729`](https://github.com/GitoxideLabs/gitoxide/commit/cf3b729a5a723329dad91cd51d08e8dd40e6f3d5))

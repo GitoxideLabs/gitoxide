@@ -263,7 +263,8 @@ release *args:
 unique-v-tag:
     etc/scripts/unique-v-tag.sh
 
-# Trigger production `release.yml` on the current `v*` tag. For testing, see DEVELOPMENT.md instead.
+# This manual dispatch requires an authenticated GitHub CLI.
+# Run `release.yml` for the unique `v*` tag at `HEAD` (defaults to `GitoxideLabs/gitoxide`). See CONTRIBUTING.md for fork tests.
 [group('Releases')]
 run-release-workflow repo='':
     optional_repo_arg={{ quote(repo) }} && \

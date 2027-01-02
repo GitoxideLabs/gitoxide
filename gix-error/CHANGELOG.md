@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.4 (2027-01-02)
+
+### New Features
+
+- <csr-id-83693670a529b948426de407ed018c12317789ba/> flatten thread join results and report panics via extension trait
+  <!-- agent -->
+  Joining a worker that returns `gix_error::Result<T>` adds a second
+  result layer for panics. Provide `ThreadResultExt::or_panic_error()`
+  so callers can propagate a worker failure or panic through the same
+  `Result`.
+  
+  Pass through the worker's value or error. For a panic, include the
+  supplied thread name and any `&str` or `String` payload, and record
+  the location of the conversion call.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 5 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 1 commit was understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3324 from gabrielvfonseca/docs/fix-typos ([`537804b`](https://github.com/GitoxideLabs/gitoxide/commit/537804b9f2c6bb67743ddf46e688eb365f597258))
+  - Fix typos in documentation and comments, and make `typos` pass cleanly ([`f8d13d2`](https://github.com/GitoxideLabs/gitoxide/commit/f8d13d2eab463852557a186715dfb26c568b9b67))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Flatten thread join results and report panics via extension trait ([`8369367`](https://github.com/GitoxideLabs/gitoxide/commit/83693670a529b948426de407ed018c12317789ba))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.5.3 (2026-11-22)
 
 ### New Features
@@ -56,7 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 6 commits contributed to the release.
+- 7 commits contributed to the release.
 - 31 days passed between releases.
 - 2 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -68,6 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3155 from arthurzam/fix-merge-driver-conflict-exit ([`89c3026`](https://github.com/GitoxideLabs/gitoxide/commit/89c302650b4ae97e8315b10067436f7056e5fc9b))
   - Formalize command metadata with privacy warnings ([`6b5aa97`](https://github.com/GitoxideLabs/gitoxide/commit/6b5aa9722881d5994fbf347e51675aa02b50e3f1))
   - Merge pull request #3143 from GitoxideLabs/fast-ci ([`c4a28f8`](https://github.com/GitoxideLabs/gitoxide/commit/c4a28f8c9331603ee2e2928974ee587a23026c49))
@@ -107,18 +147,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Failed to handle 3 repositories
   
   Caused by:
-      ├─0: Directory not empty, repository="a"
-      ├─1: Directory not empty, repository="b"
-      └─2: Directory not empty, repository="c"
+  ├─0: Directory not empty, repository="a"
+  ├─1: Directory not empty, repository="b"
+  └─2: Directory not empty, repository="c"
   ```
   
   ```text
   Failed to handle 3 repositories
   
   Caused by (flattened):
-      0: Directory not empty, repository="a"
-      1: Directory not empty, repository="b"
-      2: Directory not empty, repository="c"
+  0: Directory not empty, repository="a"
+  1: Directory not empty, repository="b"
+  2: Directory not empty, repository="c"
   ```
   
   A genuine chain describes successive causes instead:
@@ -127,9 +167,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Organizing failed
   
   Caused by:
-      0: Failed to handle repository, repository="a"
-      1: Failed to rename repository
-      2: Directory not empty
+  0: Failed to handle repository, repository="a"
+  1: Failed to rename repository
+  2: Directory not empty
   ```
   
   `organise` now retains a per-repository context with `repository` path

@@ -5,6 +5,76 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.30.0 (2027-01-02)
+
+### Bug Fixes
+
+- <csr-id-38497bcad4a273efce67698b6d35cfbfa89bbc17/> order prefixes longer than the candidate object ID
+  Pack indexes pass prefix queries to `Prefix::cmp_oid()` during binary
+  search. A SHA-256 prefix can be longer than a SHA-1 candidate, but the
+  comparison assumed both byte slices covered the full prefix.
+  
+  Compare the available bytes when either slice is too short. A longer
+  prefix sorts after a candidate with identical leading digits, so it
+  cannot match but still directs the search to the correct side.
+- <csr-id-bc59c36dada91d6e5fe29ebbe1ed3e1bb9975af5/> reject out-of-range `Prefix` hex lengths during deserialization
+  Previously, `Prefix` derived `serde::Deserialize` without validating that `hex_len <= bytes.kind().len_in_hex()`. A deserialized SHA-1 prefix declaring 41 hex digits (or SHA-256 declaring 65) would violate `Prefix` invariants: `hex_to_buf` with `Hex::leading_digits` silently clamped it to 40/64 digits while `hex_len()` still reported 41/65, and `cmp_oid` could index past the digest.
+  
+  Validate `hex_len <= bytes.kind().len_in_hex()` in a manual `serde::Deserialize` implementation while keeping the `"Prefix"` struct wire name and preserving valid `0..=3` prefixes (as produced by `ObjectId::to_prefix`), so `hex_to_buf` stays free of extra checks on the hot path.
+
+### Performance
+
+- <csr-id-0b2545923412a4fa95ffb2e95f079982a49d637d/> encode only selected leading digits for prefixes and `HexDisplay`
+  Use `faster_hex::Hex::new(...).leading_digits(...).encode_to(...)` from `faster-hex` 2.1 in `Prefix::hex_to_buf` and `HexDisplay::{fmt, eq_str}`:
+  
+  - `Prefix::hex_to_buf` replaces its manual even/odd nibble split, inline lookup table, and `std::str::from_utf8_mut` validation with `Hex::leading_digits(self.hex_len).encode_to(buf)`.
+  - `HexDisplay::fmt` and `HexDisplay::eq_str` encode only the clamped leading digits instead of always formatting the full 40- or 64-character digest.
+  - `HexDisplay::eq_str` and `oid::eq_str` reject length mismatches before encoding, and full-length `HexDisplay::eq_str` delegates to `oid::eq_str`.
+  - Extend `gix-hash` integration tests to cover empty, odd, even, full, and clamped lengths for SHA-1 and SHA-256, trailing caller-buffer preservation, undersized-buffer panic behavior, and `eq_str` length/case rejection.
+
+### Changed (BREAKING)
+
+- <csr-id-f3bf8b723b6f392dd55522d8fa836e729fb75dc7/> poll cancellation predicates when hashing streams
+  <!-- agent -->
+  Accept closures through the existing stream hashing entry points in
+  `gix-hash` and `gix-object`. This lets callers reuse their operation's
+  cancellation check. Callers that never cancel can pass a constant
+  predicate.
+  
+  Update existing callers and verify that hashing preserves the I/O
+  interruption kind when a predicate with local mutable state cancels.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 12 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 4 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3262 from MarkBlum-Shopify/fix/pack-odb-hash-zlib ([`af6331f`](https://github.com/GitoxideLabs/gitoxide/commit/af6331fb44ab4b7e7925e91760f12403fa2a874f))
+  - Review ([`c05595e`](https://github.com/GitoxideLabs/gitoxide/commit/c05595ef92bb9c26b92e2a59a87d7b45df7e7b2a))
+  - Order prefixes longer than the candidate object ID ([`38497bc`](https://github.com/GitoxideLabs/gitoxide/commit/38497bcad4a273efce67698b6d35cfbfa89bbc17))
+  - Merge pull request #3272 from zhangsoledad/faster-hex-2.1 ([`9489c73`](https://github.com/GitoxideLabs/gitoxide/commit/9489c736166a36cbaa032a3c377c2da84c5c0154))
+  - Review ([`63cff37`](https://github.com/GitoxideLabs/gitoxide/commit/63cff37e505011e6bc66c72b54c78e8a17918852))
+  - Reject out-of-range `Prefix` hex lengths during deserialization ([`bc59c36`](https://github.com/GitoxideLabs/gitoxide/commit/bc59c36dada91d6e5fe29ebbe1ed3e1bb9975af5))
+  - Review ([`1f63508`](https://github.com/GitoxideLabs/gitoxide/commit/1f635082225b4938f3e408e7f331913e4ebc1b0a))
+  - Encode only selected leading digits for prefixes and `HexDisplay` ([`0b25459`](https://github.com/GitoxideLabs/gitoxide/commit/0b2545923412a4fa95ffb2e95f079982a49d637d))
+  - Upgrade `faster-hex` to 2.1 in `gix-hash` and `gix-packetline` ([`b169b8f`](https://github.com/GitoxideLabs/gitoxide/commit/b169b8fcee47a7cccad8d0d5cdfa0e0549f6d16c))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Poll cancellation predicates when hashing streams ([`f3bf8b7`](https://github.com/GitoxideLabs/gitoxide/commit/f3bf8b723b6f392dd55522d8fa836e729fb75dc7))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.29.0 (2026-11-22)
 
 ### Changed (BREAKING)
@@ -41,7 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 16 commits contributed to the release.
+- 17 commits contributed to the release.
 - 31 days passed between releases.
 - 1 commit was understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -53,6 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3221 from zhangsoledad/zhangsoledad/upgrade-faster-hex-2 ([`8690294`](https://github.com/GitoxideLabs/gitoxide/commit/8690294297e0b954e64bb31712838f2be650e84f))
   - Upgrade `faster-hex` to 2.0 in `gix-hash` and `gix-packetline` ([`a7e7394`](https://github.com/GitoxideLabs/gitoxide/commit/a7e739482cd6fe357ca8ebdbf82da5f1945e3e38))

@@ -5,6 +5,480 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.89.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-38fcb1228127b5178b99af06ed5af2c7036d77fa/> share loaded packs across stores with different handle defaults
+  When `gix` converts a repository into a thread-safe one, new handles
+  should inherit its in-memory configuration. Returning the original
+  `Store` loses overrides, while reopening the object database discards
+  already loaded packs and indices.
+  
+  Add `Handle::store_with_handle_defaults()` to reuse the original store
+  when the defaults match. Otherwise, share the pack catalog, refresh
+  coordination and metrics through `Arc<StoreState>` while keeping the
+  handle's refresh mode, loose compression, sharing permissions and sync
+  method as independent defaults for new handles.
+  
+  Use `Store::with_refresh()` to set the initial refresh mode instead of
+  having `to_handle()` and `to_handle_arc()` always use the library default.
+- <csr-id-f85d5ff36c1f7335d8dd4d856b687db780955c8c/> support standalone lookups in `memory::Storage`
+  <!-- agent -->
+  The notification monitor needs to read indexed ignore-rule blobs from
+  its own cache after dropping the repository that supplied them. Let it
+  use `memory::Storage` directly as an object source.
+  
+  Implement `gix_object::{Find, Exists, FindHeader}`, `gix_odb::Header`,
+  and `gix_pack::Find`. Pack-aware callers can read in-memory objects
+  without pack locations, index offsets, or entries. Share object copying
+  and header lookup with `Proxy`, and test detached reads and fallback
+  to disk through the proxy.
+
+### Bug Fixes
+
+- <csr-id-40570e1457a0777ea3af3b0dde302e1d5248f06a/> recheck the refresh cooldown before scanning
+  <!-- agent -->
+  The mixed stale-handle test on CI can observe an extra disk scan. A lookup
+  passes the cooldown check, then samples the completion counter and the catalog
+  after a concurrent refresh has already updated both.
+  
+  Check the shared timestamp again under the store write lock before scanning. The
+  deterministic regression pauses the lookup after its initial check and verifies
+  that it reuses the refresh that discovered the new pack.
+- <csr-id-1e76df0ec72d7546f240784ae83ec683c44ddc34/> keep rooted alternates on the current Windows drive
+  <!-- agent -->
+  A nested alternate can list `\cache\objects` from a different drive.
+  Using the listing directory's drive can miss the objects or search a
+  different store. Git resolves these paths on the current drive.
+  
+  Pass the captured `current_dir` as the base for rooted entries. The
+  regression supplies two different drives to the nested lookup.
+- <csr-id-4dfc9eff1e7251d662c3d4ac1c7b469d46c967c8/> skip alternates with invalid parent directories
+  <!-- agent -->
+  Canonicalizing a nested alternate could remove a missing component
+  followed by `..` and expose objects through a path the filesystem could
+  never traverse. Git checks the intermediate directories and skips the
+  broken entry.
+  
+  Resolve each hop with `gix_path::realpath_strict()`. The nested alternate
+  fixture records Git's results for both the broken entry and the valid
+  path with long detours.
+- <csr-id-09ccaea0dcd94589777355d876d2ddd4f6faec62/> resolve nested relative alternates from their own objects directory
+  A relative path in `objects/info/alternates` is relative to the objects
+  directory that contains that file, as in Git. `alternate::resolve()`
+  joined every relative path onto the first objects directory instead,
+  so an alternate listed by another alternate was looked up in the wrong
+  place and its objects were missed.
+- <csr-id-95d5affabc07a69a85574f2948127e37bc45954b/> recheck stale handles after coalesced refreshes
+  <!-- agent -->
+  A competing thread can publish a catalog between a waiter's
+  observation of the refresh completion counter and its observation
+  of the shared catalog. Coalescing can then report no update even
+  though the waiter's handle still points to the previous state.
+  
+  When consolidation returns no snapshot, compare the caller's marker
+  with the current catalog before concluding that no state changed.
+  Apply the same check to lazy initialization and reuse it after
+  contended index loading.
+- <csr-id-3113893636eeb0003dbfc8d5a674ece23f6fd5e1/> model dynamic-store operations and maintenance in fuzz test
+  <!-- agent -->
+  Add one deterministic single-threaded opcode VM for multiple handles,
+  component-wise pack publication and removal, MIDX replacement, alternates,
+  malformed resources, loose-object lifecycle, slot pressure, stable locations,
+  iteration, prefix operations, and refresh policies.
+  
+  Give every opcode an explicit reproducible outcome and validate queries,
+  shared-store checkpoints, retained locations, refresh counts, and fixture
+  convergence against the generated disk model. Deterministic time covers strict,
+  duration-based, and never-refresh behavior without wall-clock races.
+  
+  Keep readable corpus seeds for interrupted maintenance, load recovery, stale
+  snapshots, cloned handles, MIDX transitions, growable stores, and minimized
+  regressions.
+  
+  Use `gix_error::Error` for query and write error classification, matching the
+  public ODB APIs, and raise native iterator errors into the same type. The old
+  `Exn` classifier signatures caused 13 `E0308` mismatches in both the `test`
+  job's standalone fuzz-workspace check and CIFuzz's `Build Fuzzers` step.
+- <csr-id-da7672b48f5a911cbeec2b845a2269dcdf5d88e6/> resolve live pack offsets across handles
+  <!-- agent -->
+  A stable handle with an already loaded index could read a pack location after
+  an independent handle mapped the pack, but its offset lookup still returned no
+  mapping. Mapping a pack does not advance the index marker, so refreshing the
+  handle-local snapshot could not discover it.
+  
+  Resolve the live index and pack together from the shared store for both
+  entry-by-location and pack-offset lookups. Extend the independent-handle
+  regression to load its index before pack mapping and verify offsets for
+  standalone and multi-pack indices.
+  
+  An independent handle looking for a known pack ID collected every
+  loaded index and waited for unrelated in-flight index loads. Read
+  the matching index and pack from one pinned catalog slot. Reuse
+  offset iteration for local, retained and live indices. The threaded
+  regression pauses the load of another index and completes both
+  location reads while it is paused.
+- <csr-id-9ff8adda97930f3e4b918e2087b014a72d78b896/> assign store-unique pack IDs and reset caches on conversion
+  <!-- agent -->
+  Different pack paths can have the same `CRC32`. Using that value as a
+  pack ID can make stable locations select another pack's bytes or object
+  IDs. Assign a new ID at each successful open from a counter shared
+  across the store's catalog generations, and return an error at
+  exhaustion before the sequence can wrap.
+  
+  Rebuilding an `Rc`-backed store through `Cache::into_arc()` starts a
+  fresh ID sequence. Recreate the decoded-pack cache through its existing
+  constructor so a pack ID and delta offset cannot select bytes cached
+  by the old store. Keep the object-ID cache and its policy. An already
+  `Arc`-backed store keeps its caches.
+- <csr-id-b93e5f2817df00ae55e3ccd7bcbc5a6b2be0c8cb/> keep searching usable indices after a load failure
+  <!-- agent -->
+  
+  One malformed index can hide otherwise readable objects in other packs.
+  It can also prevent a miss from discovering newly published packs or
+  alternate object stores.
+  
+  Continue loading unchecked indices and retry repaired ones despite other
+  failed slots. Search newly published sources when refresh is allowed.
+  Keep the original load diagnostic for unresolved lookups and operations
+  that require complete index coverage.
+  
+  Criterion on macOS arm64, 12 samples over the series from
+  catalog publication to this change: cold standalone lookup was
+  93.72 us to 95.07 us with no significant difference. Cold MIDX
+  lookup was 91.05 us to 93.63 us, and a strict miss was 73.62 us
+  to 75.64 us. A cached malformed-index miss was 3.74 us to 3.78 us.
+  The error cases that now find an object are covered by the lookup
+  and alternate-store regression tests.
+- <csr-id-4865cb9a952dee5fd233b51a4965724ef2847533/> publish pack resources and slot mappings together
+  Add a `test-support` feature to be able to better control what happens
+  during tests, and create specific situations deterministically.
+  
+  Besides that, it keeps an arc-swappable catalog for concistency,
+  whose contents was previously separate and thus could go out of sync.
+  
+  <!-- agent -->
+  Publish the slot index and resource nodes in one catalog so a handle
+  cannot pair a refresh generation with files assigned by another
+  generation. Replace rewritten multi-pack indices at their logical slot
+  while snapshots and stable locations retain the resources they saw.
+  Remove the bit limits tied to slot-derived pack IDs.
+  
+  Share index, pack, and refresh outcomes among contending handles.
+  Preserve loaded multi-pack components across redundant loads. Publish
+  another catalog when a missing pack reappears and becomes loadable,
+  while failed packs keep their own retry rules. Reserve the starting
+  slot vector fallibly so an oversized minimum returns an error.
+  
+  When converting a handle into an `Arc`-backed store, explicitly leave
+  the old store's retained indices behind. Keep the repository reopening
+  path compatible with the feature-gated `test-support` synchronization
+  hooks used in workspace CI.
+- <csr-id-9e8b922b70b78b1b47821098b939e2c0019ca816/> preserve usable state when reconciling pack changes
+  <!-- agent -->
+  
+  Running out of slots can leave packed objects without a usable index
+  catalog. Check capacity before reassigning slots and treat unexpectedly
+  vacant slots as candidates for reassignment. A failed first scan leaves
+  initialization retryable, including with `RefreshMode::Never`. When a
+  later refresh exceeds capacity, keep previously loaded packs usable.
+  
+  Remember malformed-file errors while the file metadata is unchanged.
+  Retry changed indices and transient pack-open errors, including
+  permission failures for which the file size and modification time stay
+  the same. Preserve existing usable state across incomplete maintenance
+  transitions.
+  
+  Exercise repeated capacity failures and subsequent recovery, vacant
+  slots, replacement during a failed load, and unchanged transient I/O
+  failures.
+- <csr-id-7ab2f4974d87446974c9f6e2f6a68875d9a74f81/> detect multi-pack index replacements by checksum
+  <!-- agent -->
+  A replacement multi-pack index can have the same modification time as
+  its predecessor. Compare the checksums of the opened indexes instead
+  of their timestamps so refresh discovers packs added by a replacement.
+  When the checksum changes, load the replacement into a separate slot
+  so existing pack locations can still be resolved.
+  
+  Keep sorting indexes by size without collecting modification times.
+  Cover a same-mtime replacement that adds a pack while a stable handle
+  still holds a location from the previous index.
+- <csr-id-d79dd30edc3fac2e7ddcbcace62f95fe7ed863b5/> reserve the full loose object path
+  Repeated loose object lookups in #2878 identify path assembly as a cost independent of pack loading. Allocate space for the root, hash, and separators together to avoid growing the buffer during either append.
+
+### Other
+
+- <csr-id-3e5566e04aa1a936dfdfd3d5eccc577fb158a927/> run dynamic scenarios with contending handles
+  <!-- agent -->
+  Provide a dedicated Just recipe that exercises the dynamic ODB scenario suite
+  with eight persistent or synchronized handles. Keep the test harness itself
+  single-threaded so each scenario controls its filesystem mutations and Store
+  interleavings while applying real intra-scenario contention.
+  
+  Have CI call the reproducible recipe and use the workflow-native
+  five-minute step timeout so retry loops and deadlocks fail without adding a
+  platform-specific command to the Justfile.
+
+### Performance
+
+- <csr-id-871bcbab73cb8b1416e2fc41222494564caac715/> avoid quadratic multi-pack index filtering
+  A monorepo with roughly 17,000 packs exposed the cost of scanning all MIDX filenames for each pack index during object database refresh. Collect the borrowed paths in a `HashSet` so each membership check takes constant time on average.
+- <csr-id-c6aea8e4d92aa8a6824a398c3e206483103cff1d/> benchmark scan-free opening and refresh windows
+  <!-- agent -->
+  Measure scan-free opening, first lookup from a one-slot scan-free store,
+  fresh and expired refresh windows, and discovery of a published pack
+  after the freshness window expires.
+  
+  Keep the existing strict and never-refresh workloads for comparison with
+  the baseline. Match the fixed-capacity opening workload by its former
+  `dynamic/open/given` ID when comparing with results from before the
+  `Slots::Limit` rename.
+- <csr-id-79d50b879205efcf0afbdfd1f745bda5731de3c8/> avoid shared retention locks on warm pack lookups
+  <!-- agent -->
+  Stable handles share a retention collection to keep pack resources
+  available through maintenance. Repeated object, location, and pack
+  copying operations took the shared mutex even when a worker already
+  held the relevant resources in its own snapshot.
+  
+  Reuse local pack entries before consulting shared retention, and
+  remember which packs a snapshot already retained. When enumerating a
+  retired index, clone the retained lookup under the lock and release
+  the lock before collecting its entries. The clone pins the resources
+  through enumeration.
+  
+  Cover standalone packs and multi-pack indices with the shared lock
+  held, and preserve lookup and enumeration through stable clones
+  after maintenance removes their sources.
+- <csr-id-a13198c31ef774fce47cc8ed9deef29b8f57f060/> establish dynamic-store baseline workloads
+  <!-- agent -->
+  Use the shared deterministic ODB fixture to measure startup scanning, cold and
+  warm packed lookups, repeated misses, prefix disambiguation, pack publication,
+  fixed-slot pressure, concurrent access, and CPU over-commitment before changing
+  the dynamic ODB implementation.
+  
+  Compare the original strict and never-refresh policies, and use Store
+  metrics outside timed paths to verify that each workload reaches its intended
+  refresh behavior. These common benchmark groups remain available after the
+  implementation changes for direct Criterion comparisons.
+
+### Test
+
+- <csr-id-b07fbaab76ccd8b82ab7ba09fba655ee55681a60/> mix concurrent operations on stale handles
+  <!-- agent -->
+  Drive find, header, exact-prefix, iteration, miss, and stable-location
+  operations from distinct pre-mutation handles after publishing a new pack. This
+  exercises shared refresh and loading through different public paths instead of
+  making every worker repeat one lookup.
+  
+  Use a bounded result channel for liveness and Store metrics to require one
+  coalesced refresh for the known disk mutation. Iteration asserts its documented
+  current-catalog snapshot semantics while lookup operations discover the new
+  pack.
+- <csr-id-4b735f7953080daf32a34ee0acfb0176586be3e5/> overlap maintenance mutations with lookups
+  <!-- agent -->
+  Use deterministic Store synchronization points to remove a pack while handles
+  contend for its slot, rewrite a multi-pack index while a refresh is paused, and
+  resolve an old stable location while a grown catalog is being published. These
+  schedules model maintenance transitions without relying on scheduler luck.
+  
+  Bound synchronization waits and assert that pack loads and refreshes complete
+  once, publish a coherent catalog, and preserve stable locations.
+- <csr-id-202782a18e29d03fcdc42f26db66c2ab69cbad1f/> establish dynamic-store scenarios and fuzz corpus
+  <!-- agent -->
+  
+  Introduce the fuzz-package skeleton alongside the corpus it documents. The
+  concrete VM target and dependencies remain with the later change that introduces
+  its implementation.
+
+### Changed (BREAKING)
+
+- <csr-id-e076f5f31cc3343377d7784266591728d44f17e3/> replace `exists_without_refresh()` with `contains_for_write()`
+  Performance seems to be slightly impacted, but then again, it probably means
+  nothing in the real. And if so, we will find out about it I am sure.
+  
+  <!-- agent -->
+  
+  The fallible presence API made duplicate-write preflight abort when a
+  corrupt index left object presence uncertain. Use `contains_for_write()`
+  on the dynamic handle and memory proxy so blob, stream, object, buffer,
+  and known-ID writes can create a loose copy in that case.
+  
+  The write preflight can initialize the store and load known indices
+  without triggering a pack refresh. It skips unreadable index entries
+  so a healthy index or loose copy can still suppress a duplicate write.
+  Callers that need a fallible check with refresh disabled can configure
+  the handle with `refresh_never()` and use `Exists::exists()`.
+  
+  Validate standalone offsets and MIDX pack references and offsets in the
+  shared presence lookup. Strict presence checks and fetch ref updates
+  then report corrupt locations. Cover malformed locations, deferred
+  index-load errors, in-memory hits, and permissive loose writes.
+  
+  In the original 12-sample Criterion run on macOS ARM64, the warm MIDX
+  write preflight went from 4.76 ns to 6.28 ns with location validation.
+- <csr-id-7760bc0c19107cd2387b6b207a34aa73d16c4cd7/> make object presence checks fallible
+  <!-- agent -->
+  `contains()` discarded `load_one_index()` failures and returned `false`,
+  allowing callers to mistake incomplete index coverage for an absent object.
+  This defeats the dynamic store's deferred-error handling and hides broken
+  indices during duplicate checks, fetch, and connectivity checks.
+  
+  Return `Result<bool>` from `gix_pack::Find::contains()`,
+  `gix_object::Exists::exists()`, `exists_without_refresh()`, and
+  `gix::Repository::has_object()`. Propagate errors through their wrappers,
+  callers, and the fuzz target while retaining in-memory hits and the
+  porcelain's synthetic empty tree. Clear incomplete `gix-fsck` traversal
+  state after a failed presence check so retrying cannot silently succeed.
+  
+  Extend regression coverage for healthy indices alongside malformed ones,
+  true absence, disabled refresh, full-length prefixes, in-memory objects,
+  write checks, and repeated connectivity checks.
+- <csr-id-528011a80d6dc0741e172d79a8fc637a8448d130/> rename the fixed cap from `Slots::Given` to `Slots::Limit`
+  <!-- agent -->
+  
+  The fixed-size mode caps the number of pack indices the store can hold.
+  A refresh reports a slot exhaustion error if the discovered indices
+  cannot fit. `Slots::AsNeededByDiskState` already grows on refresh, so
+  name the fixed-size variant for the bound it imposes.
+  
+  Update workspace callers and documentation. The fixed-capacity opening
+  benchmark ID changes from `dynamic/open/given` to `dynamic/open/limit`.
+
+### New Features (BREAKING)
+
+- <csr-id-f7aabc5eeba564fbb1b58a9900549b2d89da1dda/> support synchronization of loose objects
+  <!-- agent -->
+  Allow loose stores and individual dynamic handles to sync compressed
+  objects before publication. Keep the method with the handle so an
+  already-open store can honor a repository policy change without
+  affecting other handles.
+  
+  The loose and dynamic store options now include `sync_method`.
+- <csr-id-a4508057cb21bf4f36aa481a340b539e87448c72/> throttle object refreshes and retry invalidated loads
+  <!-- agent -->
+  Repeated misses can rescan packs and alternates even when disk state
+  has not changed. Add a store-wide `RefreshMode::AfterDuration` window
+  measured from the last successful post-initialization refresh. Give
+  `gix` handles a one-second default via
+  `gitoxide.objects.refreshAfter`. Zero restores refresh on every miss.
+  Failed refreshes and known missing packs remain immediately retryable.
+  
+  Invalidate freshness after publishing a fetched pack. An explicit
+  stale notification also clears saved load failures so same-size,
+  same-mtime repairs become visible. Reconcile any unloaded pack lookup
+  from a retired multi-pack index with the current catalog before it
+  can reuse a saved failure.
+  
+  Use a test clock to cover deadlines and contention. Cover repairs
+  that preserve file metadata and cached settings after invalid
+  configuration. Account for the additional repository configuration
+  in the SHA-256 network-client size checks.
+- <csr-id-1925f447eb259e378d63092d1b1e99584431fa64/> default to scan-free object store opening
+  <!-- agent -->
+  Add `Slots::Growable { initial }` and make `initial: 32` the default.
+  Allocate the initial slots at open and defer pack enumeration and
+  alternate resolution until the store needs them.
+- <csr-id-b27c182437539e48ebaec4f68336ff4401f1c95f/> enforce decode limits and validate loose object streams
+  <!-- agent -->
+  Pack entries and loose objects declare their inflated sizes before
+  those sizes can be verified. Carry the configured pack entry and decode
+  workspace limits through pack loading, alternate object stores, pack
+  location lookup, and pack and multi-pack index verification. Fetch
+  indexing inherits the limits and reopening the store with an absolute
+  path preserves them.
+  
+  Read loose object headers into a fixed-size buffer and check the body
+  size against the workspace limit before reserving space. Resume the
+  same zlib stream when needed, require the exact body length and a valid
+  trailer, and reject bytes after the stream. Test trailing-byte rejection
+  against Git both when the object fits in the header buffer and when
+  inflation must resume.
+  
+  Add `decode_limits` to dynamic store options and
+  `max_decode_workspace_bytes` to loose store options. The limits default
+  to `None`. Adapt exhaustive option literals in the same commit.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 61 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 30 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3441 from GitoxideLabs/sync-followup ([`5ead4fa`](https://github.com/GitoxideLabs/gitoxide/commit/5ead4faade3c943e502dd6b61a30fb5b1c90949d))
+  - Share loaded packs across stores with different handle defaults ([`38fcb12`](https://github.com/GitoxideLabs/gitoxide/commit/38fcb1228127b5178b99af06ed5af2c7036d77fa))
+  - Use portable creation permissions for locks, packed refs and objects ([`fc9dd36`](https://github.com/GitoxideLabs/gitoxide/commit/fc9dd3651e6130313936822d5dd063a6c84515d2))
+  - Support synchronization of loose objects ([`f7aabc5`](https://github.com/GitoxideLabs/gitoxide/commit/f7aabc5eeba564fbb1b58a9900549b2d89da1dda))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Support standalone lookups in `memory::Storage` ([`f85d5ff`](https://github.com/GitoxideLabs/gitoxide/commit/f85d5ff36c1f7335d8dd4d856b687db780955c8c))
+  - Merge pull request #3374 from GitoxideLabs/object-parsing-fix ([`6e50eb1`](https://github.com/GitoxideLabs/gitoxide/commit/6e50eb1dd3aa774570fb193cbcf774c3e04a4776))
+  - Recheck the refresh cooldown before scanning ([`40570e1`](https://github.com/GitoxideLabs/gitoxide/commit/40570e1457a0777ea3af3b0dde302e1d5248f06a))
+  - Merge pull request #3362 from GitoxideLabs/sirocco-default ([`a9fe42d`](https://github.com/GitoxideLabs/gitoxide/commit/a9fe42d1a270bbe1cf42b2520e64b9ef659911af))
+  - Merge pull request #3339 from GitoxideLabs/update-deps ([`f00f26c`](https://github.com/GitoxideLabs/gitoxide/commit/f00f26c252b1d2fd34e05c6b64cda9011e185e37))
+  - Update dependencies ([`ff70660`](https://github.com/GitoxideLabs/gitoxide/commit/ff70660df6cd4a2ef925f84fe3ede4cdbe55b5bf))
+  - Merge pull request #3338 from chrisvander/speed-up-midx-filtering ([`b532178`](https://github.com/GitoxideLabs/gitoxide/commit/b5321784a9838640a6ad75b6ef81185cf71875ba))
+  - Review ([`5482409`](https://github.com/GitoxideLabs/gitoxide/commit/54824095b25e167097255fe33c371c1215931577))
+  - Avoid quadratic multi-pack index filtering ([`871bcba`](https://github.com/GitoxideLabs/gitoxide/commit/871bcbab73cb8b1416e2fc41222494564caac715))
+  - Merge pull request #3328 from GitoxideLabs/sharednet-review/5da5bfb1-F-18 ([`a7f25d2`](https://github.com/GitoxideLabs/gitoxide/commit/a7f25d257108f597ea24242b22088a52eb9509d7))
+  - Keep rooted alternates on the current Windows drive ([`1e76df0`](https://github.com/GitoxideLabs/gitoxide/commit/1e76df0ec72d7546f240784ae83ec683c44ddc34))
+  - Skip alternates with invalid parent directories ([`4dfc9ef`](https://github.com/GitoxideLabs/gitoxide/commit/4dfc9eff1e7251d662c3d4ac1c7b469d46c967c8))
+  - Review ([`d0082e7`](https://github.com/GitoxideLabs/gitoxide/commit/d0082e7fcbd7092b0c734bf2935c548d6b41cf7e))
+  - Resolve nested relative alternates from their own objects directory ([`09ccaea`](https://github.com/GitoxideLabs/gitoxide/commit/09ccaea0dcd94589777355d876d2ddd4f6faec62))
+  - Merge pull request #3309 from GitoxideLabs/fix-merge-fuzz ([`2a18889`](https://github.com/GitoxideLabs/gitoxide/commit/2a18889fb1ec88afe66c5c50298bc2123083c451))
+  - Only infer packed-object readability from object reads ([`f591f73`](https://github.com/GitoxideLabs/gitoxide/commit/f591f73084a7e9d9bd33dd037f9a2a85a9acd94e))
+  - Merge pull request #3295 from GitoxideLabs/fix-odb-panic ([`39d55cf`](https://github.com/GitoxideLabs/gitoxide/commit/39d55cf7c5039a72cdd8cfef33478962c492dad4))
+  - Expire unreachable observations in dynamic ODB fuzzing ([`db133e7`](https://github.com/GitoxideLabs/gitoxide/commit/db133e7ab6fe50238d41527e95f606645064c29f))
+  - Merge pull request #2853 from GitoxideLabs/odb-parallelism ([`9fd2e0d`](https://github.com/GitoxideLabs/gitoxide/commit/9fd2e0d934d4e38eb26c27fc2b14f18768aa7be8))
+  - Replace `exists_without_refresh()` with `contains_for_write()` ([`e076f5f`](https://github.com/GitoxideLabs/gitoxide/commit/e076f5f31cc3343377d7784266591728d44f17e3))
+  - Make object presence checks fallible ([`7760bc0`](https://github.com/GitoxideLabs/gitoxide/commit/7760bc0c19107cd2387b6b207a34aa73d16c4cd7))
+  - Run dynamic scenarios with contending handles ([`3e5566e`](https://github.com/GitoxideLabs/gitoxide/commit/3e5566e04aa1a936dfdfd3d5eccc577fb158a927))
+  - Mix concurrent operations on stale handles ([`b07fbaa`](https://github.com/GitoxideLabs/gitoxide/commit/b07fbaab76ccd8b82ab7ba09fba655ee55681a60))
+  - Overlap maintenance mutations with lookups ([`4b735f7`](https://github.com/GitoxideLabs/gitoxide/commit/4b735f7953080daf32a34ee0acfb0176586be3e5))
+  - Test stale handles seeing new packs before the refresh deadline ([`2563cef`](https://github.com/GitoxideLabs/gitoxide/commit/2563cef18e75690ae698236896092ecaa2dc8f99))
+  - Recheck stale handles after coalesced refreshes ([`95d5aff`](https://github.com/GitoxideLabs/gitoxide/commit/95d5affabc07a69a85574f2948127e37bc45954b))
+  - Exercise dynamic ODB scenarios with persistent contending handles ([`cd143c5`](https://github.com/GitoxideLabs/gitoxide/commit/cd143c5dc3d5b07ab336f58cef5cd88ef6893790))
+  - Test index-load registration under slot contention ([`3eb147f`](https://github.com/GitoxideLabs/gitoxide/commit/3eb147fa701adc6b9ad996903eb7460f4ddf604a))
+  - Benchmark scan-free opening and refresh windows ([`c6aea8e`](https://github.com/GitoxideLabs/gitoxide/commit/c6aea8e4d92aa8a6824a398c3e206483103cff1d))
+  - Make the dynamic ODB fuzzer self-contained and handle slot limits ([`0a1196f`](https://github.com/GitoxideLabs/gitoxide/commit/0a1196faad360f74aca1329c914eafb43a64f93d))
+  - Model dynamic-store operations and maintenance in fuzz test ([`3113893`](https://github.com/GitoxideLabs/gitoxide/commit/3113893636eeb0003dbfc8d5a674ece23f6fd5e1))
+  - Throttle object refreshes and retry invalidated loads ([`a450805`](https://github.com/GitoxideLabs/gitoxide/commit/a4508057cb21bf4f36aa481a340b539e87448c72))
+  - Resolve live pack offsets across handles ([`da7672b`](https://github.com/GitoxideLabs/gitoxide/commit/da7672b48f5a911cbeec2b845a2269dcdf5d88e6))
+  - Test pack generation after maintenance removes the source pack ([`e7e7b56`](https://github.com/GitoxideLabs/gitoxide/commit/e7e7b566d5ea61ea3a82e945b0d6d6d9cf9f848f))
+  - Avoid shared retention locks on warm pack lookups ([`79d50b8`](https://github.com/GitoxideLabs/gitoxide/commit/79d50b879205efcf0afbdfd1f745bda5731de3c8))
+  - Assign store-unique pack IDs and reset caches on conversion ([`9ff8add`](https://github.com/GitoxideLabs/gitoxide/commit/9ff8adda97930f3e4b918e2087b014a72d78b896))
+  - Keep searching usable indices after a load failure ([`b93e5f2`](https://github.com/GitoxideLabs/gitoxide/commit/b93e5f2817df00ae55e3ccd7bcbc5a6b2be0c8cb))
+  - Publish pack resources and slot mappings together ([`4865cb9`](https://github.com/GitoxideLabs/gitoxide/commit/4865cb9a952dee5fd233b51a4965724ef2847533))
+  - Default to scan-free object store opening ([`1925f44`](https://github.com/GitoxideLabs/gitoxide/commit/1925f447eb259e378d63092d1b1e99584431fa64))
+  - Rename the fixed cap from `Slots::Given` to `Slots::Limit` ([`528011a`](https://github.com/GitoxideLabs/gitoxide/commit/528011a80d6dc0741e172d79a8fc637a8448d130))
+  - Preserve usable state when reconciling pack changes ([`9e8b922`](https://github.com/GitoxideLabs/gitoxide/commit/9e8b922b70b78b1b47821098b939e2c0019ca816))
+  - Establish dynamic-store baseline workloads ([`a13198c`](https://github.com/GitoxideLabs/gitoxide/commit/a13198c31ef774fce47cc8ed9deef29b8f57f060))
+  - Establish dynamic-store scenarios and fuzz corpus ([`202782a`](https://github.com/GitoxideLabs/gitoxide/commit/202782a18e29d03fcdc42f26db66c2ab69cbad1f))
+  - Merge pull request #3249 from OlegStotsky/fix-vanished-loose-refs ([`c195542`](https://github.com/GitoxideLabs/gitoxide/commit/c195542db4029da599fe98abc59a679fa00e0979))
+  - Detect multi-pack index replacements by checksum ([`7ab2f49`](https://github.com/GitoxideLabs/gitoxide/commit/7ab2f4974d87446974c9f6e2f6a68875d9a74f81))
+  - Merge pull request #3274 from GitoxideLabs/fix-fuxx ([`f9b2c54`](https://github.com/GitoxideLabs/gitoxide/commit/f9b2c547f40390dbe4aab241765b56173cdb21b7))
+  - Enforce decode limits and validate loose object streams ([`b27c182`](https://github.com/GitoxideLabs/gitoxide/commit/b27c182437539e48ebaec4f68336ff4401f1c95f))
+  - Merge pull request #3242 from bharathvbcr/fix/status-iter-interrupt ([`883fd8b`](https://github.com/GitoxideLabs/gitoxide/commit/883fd8b89a43e947bc1f9f9ee513d86286ad7209))
+  - Merge pull request #3260 from compiler-segfault/fix/loose-object-path-capacity ([`a79df23`](https://github.com/GitoxideLabs/gitoxide/commit/a79df23a7735c3a3c653e5c68849dd1a38d2dfdc))
+  - Review ([`541984d`](https://github.com/GitoxideLabs/gitoxide/commit/541984d9319fe2b4e73e3440b95e7b9ce0b9cc22))
+  - Reserve the full loose object path ([`d79dd30`](https://github.com/GitoxideLabs/gitoxide/commit/d79dd30edc3fac2e7ddcbcace62f95fe7ed863b5))
+  - Merge pull request #3245 from GitoxideLabs/rust-1.100-alloc ([`82621c6`](https://github.com/GitoxideLabs/gitoxide/commit/82621c6fee3b2fb89c38e5af5859d2c5cd2cf4ac))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3240 from GitoxideLabs/validate-pack-offsets-on-lookup ([`5f8e26f`](https://github.com/GitoxideLabs/gitoxide/commit/5f8e26f31a49b393e4357eb5109bf8d2ac196d8a))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.88.0 (2026-11-22)
 
 ### Performance
@@ -102,7 +576,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 28 commits contributed to the release.
+- 29 commits contributed to the release.
 - 31 days passed between releases.
 - 6 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#3101](https://github.com/GitoxideLabs/gitoxide/issues/3101)
@@ -116,6 +590,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#3101](https://github.com/GitoxideLabs/gitoxide/issues/3101)**
   - Look up parsed prefixes using the store's hash kind ([`d7190f0`](https://github.com/GitoxideLabs/gitoxide/commit/d7190f0ad1a2990ad2b6d1c2a2c6c48f1cc85ec5))
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3028 from GitoxideLabs/repo-sharing-permissions ([`a77e8d4`](https://github.com/GitoxideLabs/gitoxide/commit/a77e8d4170486d8c098faa58ab0774b1eb2a2e85))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))

@@ -1,5 +1,158 @@
 
 
+## 0.5.0 (2027-01-02)
+
+### New Features
+
+- <csr-id-a63b1d3b3db556fcd4ee5a84c9aca8107c6d1427/> update `sirocco` to 0.4.3 for faster decompression
+  `sirocco` 0.4.3 decodes several symbols per table lookup where that pays
+  off, and sets up small streams faster. Its API is unchanged, and `gix`
+  printed the same output with both versions in all runs below.
+  
+  The gain in speed over 0.4.2, as CPU time of `gix` built with `max-pure`
+  on one thread, best of two or more runs, on the repositories of
+  `gitoxide` and `git`:
+  
+  | | Xeon, `gitoxide` | Xeon, `git` | M4, `gitoxide` | M4, `git` |
+  |---|---|---|---|---|
+  | `free pack index create` | 20% | 8% | 20% | 8% |
+  | `free pack verify -a less-time` | 13% | 6% | 13% | 4% |
+  | `free index checkout-exclusive` | 13% | 14% | 6% | 6% |
+  | `log` | 5% | 12% | 8% | 14% |
+  | `blame` | 4% | 3% | 4% | 2% |
+
+### Bug Fixes
+
+- <csr-id-df7618854aa1760b5e0e2f2e0a646cb576d7f832/> allow Sirocco writers during thread shutdown
+  <!-- agent -->
+  A thread-local destructor can create a writer after the current
+  thread's encoder pool has been destroyed. Looking up the pool with
+  `LocalKey::with()` panics in this case, and a panic in a thread-local
+  destructor aborts the process.
+  
+  Use `LocalKey::try_with()` and allocate an encoder when the pool is
+  unavailable. Returning the encoder already handles that case.
+  
+  The new writer regression test aborted before the fix and passes after
+  it. The test initializes the writer pool after registering its own
+  thread-local destructor, then writes and verifies a zlib stream from
+  that destructor.
+- <csr-id-373e9b03123c0ad1b80b82107a8e488a1634596b/> continue inflating across backend call limits
+  <!-- agent -->
+  `zlib-rs` clamps the available input and output to `u32::MAX` per call.
+  A valid entry can fill one capped window and return before the end of
+  its stream. Pack verification checks for `StreamEnd` and needs the full
+  stream even when the output already has enough space.
+  
+  Resume oversized inflates with the remaining input and output. Keep the
+  single-call path when both buffers fit, and stop an incomplete stream
+  when its decoder can no longer make progress.
+  
+  Run the regression with small simulated limits to check exact output,
+  consumed input, and incomplete trailers without allocating large buffers.
+
+### Changed (BREAKING)
+
+- <csr-id-a1b774bacabaa44f1ba9fc4a708cf14532d3d7e6/> make Sirocco the only Git object codec
+  <!-- agent -->
+  Sirocco was already available as an opt-in for object compression and
+  decompression. The per-object benchmark in PR #3127 showed faster
+  compression at both the loose-object and pack levels. Use Sirocco in
+  every build and remove the second implementation to avoid carrying two
+  object codecs.
+  
+  Remove the `gix-zlib/sirocco` and `gix/zlib-sirocco` features and the
+  standalone `Compress`, `Decompress`, flush modes, and
+  `stream::inflate::read()` APIs. Use `stream::deflate::Write` and
+  `Inflate` for object data. Making Sirocco unconditional raises the MSRV
+  of `gix-zlib` and `gix-encoding` to Rust 1.89. Compressed archives
+  keep using `zlib-rs` via `flate2`.
+  
+  Pack recovery needs to stop at the first corrupt entry, including
+  entries with a valid deflate stream and a damaged Adler-32 checksum.
+  Use Sirocco's decoder with a bounded history buffer to check Adler-32
+  during recovery and direct pack verification. Normal pack indexing
+  measures entries with the fast scanner and checks member checksums
+  when it decodes them.
+  
+  Remove `Inflate::prefix()`. Loose-object and pack delta-header probes
+  already have the full compressed input and use `Inflate::once()` with
+  bounded output buffers. Loose-object reads can report truncation
+  encountered during the probe before reserving the body buffer and
+  resume decoding with `Inflate::rest()`. Tests cover checksum failures,
+  output limits, resuming after a short output buffer, and truncation.
+  
+  Use the same object writer for the compression benchmark and for
+  preparing the decompression inputs.
+- <csr-id-e789d5e395de9b5535ff796eb234b46c6917a6c2/> require an explicit limit argument for stream measurement
+  <!-- agent -->
+  `Measure::read()` takes `Option<u64>` and replaces `read_with_limit()`.
+  A caller passes `None` for an unbounded measurement. Sirocco's scanner
+  retains its limit across resets, so set it for each stream.
+  
+  Use the inflated size from the pack entry header as the scanner's cap.
+  Both backends reject excess output before consuming the full stream and
+  report it as corruption. Tests cover reusing a measurer after rejection,
+  lifting a previous limit, and accepting a stream that fits exactly.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-fac50b5786841c76d93b85e2f057f1f4cc96e736/> require stream completion in `Measure::read()`
+  <!-- agent -->
+  The `zlib-rs` backend could report the declared inflated size even
+  when EOF interrupted the zlib trailer. Pack recovery treated that as
+  a complete entry because it can legitimately rebuild a missing pack
+  checksum.
+  
+  Return sizes only after `StreamEnd` and report `UnexpectedEof` for
+  incomplete input, matching `sirocco`. Test all truncation boundaries
+  and verify that recovery keeps entries without a pack checksum but
+  drops a final entry with a truncated zlib trailer.
+  
+  Validated with the `gix-zlib` and `gix-pack` test suites on both backends.
+- <csr-id-b6b744dcc49e8e3ae51282de3ca77fabc7612eee/> require stream completion in `Inflate::rest()`
+  <!-- agent -->
+  Partial output could look like a successful decode when the input was
+  truncated or the output buffer was too short. Require both backends to
+  reach the end of the zlib stream, including its trailer when the output
+  fits exactly.
+  
+  Accept a mutable input slice and advance it on success so callers can
+  read any bytes after the stream. Adapt loose-object lookup to the new
+  signature and test that a following stream remains unread.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 13 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 7 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3433 from srijs/feat/sirocco-0.4.3 ([`03a9463`](https://github.com/GitoxideLabs/gitoxide/commit/03a9463258d6515b8ca6c1344dc23f358813296b))
+  - Update `sirocco` to 0.4.3 for faster decompression ([`a63b1d3`](https://github.com/GitoxideLabs/gitoxide/commit/a63b1d3b3db556fcd4ee5a84c9aca8107c6d1427))
+  - Merge pull request #3362 from GitoxideLabs/sirocco-default ([`a9fe42d`](https://github.com/GitoxideLabs/gitoxide/commit/a9fe42d1a270bbe1cf42b2520e64b9ef659911af))
+  - Make Sirocco the only Git object codec ([`a1b774b`](https://github.com/GitoxideLabs/gitoxide/commit/a1b774bacabaa44f1ba9fc4a708cf14532d3d7e6))
+  - Allow Sirocco writers during thread shutdown ([`df76188`](https://github.com/GitoxideLabs/gitoxide/commit/df7618854aa1760b5e0e2f2e0a646cb576d7f832))
+  - Merge pull request #3274 from GitoxideLabs/fix-fuxx ([`f9b2c54`](https://github.com/GitoxideLabs/gitoxide/commit/f9b2c547f40390dbe4aab241765b56173cdb21b7))
+  - Require stream completion in `Measure::read()` ([`fac50b5`](https://github.com/GitoxideLabs/gitoxide/commit/fac50b5786841c76d93b85e2f057f1f4cc96e736))
+  - Require stream completion in `Inflate::rest()` ([`b6b744d`](https://github.com/GitoxideLabs/gitoxide/commit/b6b744dcc49e8e3ae51282de3ca77fabc7612eee))
+  - Require an explicit limit argument for stream measurement ([`e789d5e`](https://github.com/GitoxideLabs/gitoxide/commit/e789d5e395de9b5535ff796eb234b46c6917a6c2))
+  - Continue inflating across backend call limits ([`373e9b0`](https://github.com/GitoxideLabs/gitoxide/commit/373e9b03123c0ad1b80b82107a8e488a1634596b))
+  - Merge pull request #3238 from srijs/sirocco-0.4 ([`c96c7dc`](https://github.com/GitoxideLabs/gitoxide/commit/c96c7dc09da7e2e5b2d0a246ebf5733c0d1cb1a2))
+  - Upgrade `sirocco` to 0.4 ([`19151e0`](https://github.com/GitoxideLabs/gitoxide/commit/19151e0b84bde6fc3d5b4490a2532d411507241a))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.4.1 (2026-11-22)
 
 ### New Features
@@ -27,7 +180,7 @@
 
 <csr-read-only-do-not-edit/>
 
-- 7 commits contributed to the release.
+- 8 commits contributed to the release.
 - 31 days passed between releases.
 - 1 commit was understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -39,6 +192,7 @@
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3143 from GitoxideLabs/fast-ci ([`c4a28f8`](https://github.com/GitoxideLabs/gitoxide/commit/c4a28f8c9331603ee2e2928974ee587a23026c49))
   - Discover QA work from manifests and share it between local runs and CI ([`8bf25a2`](https://github.com/GitoxideLabs/gitoxide/commit/8bf25a232d00f71f73b964f39d509ac9ae976efe))

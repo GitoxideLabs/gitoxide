@@ -5,13 +5,157 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.24.0 (2027-01-02)
+
+### Chore
+
+- <csr-id-140c94fc1b0b45fad2345fea131b8b5d757af6ed/> modernize test folder layout
+
+### New Features
+
+- <csr-id-f557fef25d18595f56d428f954811415e3b5bb73/> add gitlink-aware index entry matching
+  <!-- agent -->
+  Git 2.54.0 selects the gitlink `module` for the literal directory
+  pathspec `module/` even when the submodule has no checkout. Add
+  `Search::pattern_matching_index_entry()` so index callers can pass
+  `entry.mode.is_submodule()` and apply the same rule. Wildcards and
+  attribute lookup use the slashless index path, which keeps `mo*/`
+  and directory-only attribute rules from matching the gitlink.
+  
+  Exercise the public matcher for literal paths, wildcards,
+  exclusions, root-relative spelling, working-directory prefixes,
+  and the path and type passed to the attribute callback.
+
+### Bug Fixes
+
+- <csr-id-60dd3ccc5c7187f44faa1e0e50f2d2133b57b1ad/> preserve relative top pathspec spelling
+  <!-- agent -->
+  Git's `PATHSPEC_FROMTOP` path keeps a relative operand verbatim.
+  Normalizing `:(top,glob)bar**/./` to `bar**/` allowed it to
+  select the tracked file `bar`, which Git 2.54.0 leaves out.
+  Counting only the trailing slashes missed the dot component.
+  
+  Retain the original operand when normalization changes a relative
+  top pathspec. Use it for glob and literal comparisons. Keep the
+  normalized representation for repository-relative path handling.
+  
+  The Git file baseline covers both kinds of dot components, repeated
+  slashes inside a pattern, and a glob that normalizes to the root.
+  The Git-backed regression failed before the fix and passes with
+  the complete spelling. See `init_pathspec_item()` in Git's
+  `pathspec.c` at `566b6997dd`.
+- <csr-id-0b9754e78719e8dc0102d7a433f73386f0c08462/> preserve directory matching after final dot components
+  <!-- agent -->
+  Normalizing `bar/.` or `bar/child/..` removed the last component
+  and lost the directory boundary. If the index contained a file
+  named `bar`, Gitoxide selected it while Git 2.54.0 selected nothing.
+  
+  Git's `normalize_path_copy_len()` in `path.c` at `566b6997dd`
+  retains the separator before the removed component. Record the
+  directory requirement so the normalized path can still be stored
+  without a terminal slash. Git's top-magic operands bypass this step.
+  
+  Count the implied separator when finding the literal working
+  directory prefix. This keeps `:(glob).` from treating the brackets
+  in a working directory named `project[1]` as a glob.
+  
+  The Git-generated file baseline failed before the fix and passes
+  afterward for literal and wildcard inputs. The pathspec and walk
+  tests cover the literal prefix and top-magic directory behavior.
+- <csr-id-44c9f46178d3650285d609fad72714826ea9bfaa/> let a trailing `**/` match zero directories
+  <!-- agent -->
+  A wildcard pathspec ending in a slash discarded file candidates
+  before matching. With Git 2.54.0, `git ls-files -- ':(glob)bar**/'`
+  selects the tracked file `bar` because `**/` can consume no bytes.
+  
+  Use the full pattern for wildcard comparisons against files, so
+  wildmatch decides whether its final slash is optional. A literal
+  `bar/`, a path-aware `bar*/`, and a shell glob `bar**/` still do
+  not match that file. Directory traversal continues to match
+  slash-terminated directories.
+  
+  The Git-generated file regression failed before this change and
+  passes afterward. The gix-pathspec and gix-dir suites also pass.
+  See `match_pathspec_item()` in Git's `dir.c` at `566b6997dd`.
+- <csr-id-e0012fbd240e150648ea48c9bec55448476a5ab5/> let a leading wildcard `**` span directories
+  <!-- agent -->
+  `git ls-files -- ':(glob)su**'` selects both `sub/bar` and
+  `sub/deep/bar` in the fixture. Gitoxide selected neither because its
+  pathspec matcher used the literal-prefix handling from ignore patterns.
+  The same discrepancy could omit changed files when filtering a diff.
+  
+  Git's `git_fnmatch()` in `dir.c` splits off the literal prefix before
+  wildmatch. Compile the remaining wildcard portion and compare the
+  prefix separately so pathspec matching has the same behavior. An
+  ordinary star or a double star following another wildcard continues to
+  respect the normal pathname boundaries.
+  
+  The Git 2.54.0 file baseline failed on `:(glob)su**` before this fix.
+  Afterward the gix-pathspec, gix-glob, and gix-dir suites pass with
+  regenerated fixtures. The reference Git checkout was at `566b6997dd`.
+  
+  Independently addresses the mismatch reported by Meloneat in
+  https://github.com/GitoxideLabs/gitoxide/pull/3364.
+
+### Bug Fixes (BREAKING)
+
+- <csr-id-a4fdaead7164abcf1c67f5fafeb8b8054064205a/> keep parentheses after short pathspec magic
+  <!-- agent -->
+  Git 2.54.0 accepts `:/path` as a root-relative pathspec and
+  `:/` followed by `(build)` as a reference to a path named
+  `(build)`. Gitoxide tried to interpret the parenthesized path as
+  long magic and rejected it. A path starting with a known keyword,
+  such as `:/:(icase)file`, silently lost part of its name.
+  
+  Git's `parse_element_magic()` in `pathspec.c` at `566b6997dd`
+  chooses between long and short syntax from the first two bytes.
+  Make that same choice before consuming any short magic.
+  
+  Replace mixed forms such as `:!(literal)path` with the equivalent
+  long form `:(exclude,literal)path` when combining magic keywords.
+  
+  The short-magic regression failed on `:/` followed by `(build)`
+  before the fix. The complete gix-pathspec suite passes with the
+  regenerated Git baseline.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 12 commits contributed to the release over the course of 40 calendar days.
+- 41 days passed between releases.
+- 7 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Merge pull request #3365 from GitoxideLabs/pathspec-improvements ([`3a268c2`](https://github.com/GitoxideLabs/gitoxide/commit/3a268c29b2bf0e9abb56322522b383a3524dbfb1))
+  - Preserve relative top pathspec spelling ([`60dd3cc`](https://github.com/GitoxideLabs/gitoxide/commit/60dd3ccc5c7187f44faa1e0e50f2d2133b57b1ad))
+  - Preserve directory matching after final dot components ([`0b9754e`](https://github.com/GitoxideLabs/gitoxide/commit/0b9754e78719e8dc0102d7a433f73386f0c08462))
+  - Modernize test folder layout ([`140c94f`](https://github.com/GitoxideLabs/gitoxide/commit/140c94fc1b0b45fad2345fea131b8b5d757af6ed))
+  - Add gitlink-aware index entry matching ([`f557fef`](https://github.com/GitoxideLabs/gitoxide/commit/f557fef25d18595f56d428f954811415e3b5bb73))
+  - Keep parentheses after short pathspec magic ([`a4fdaea`](https://github.com/GitoxideLabs/gitoxide/commit/a4fdaead7164abcf1c67f5fafeb8b8054064205a))
+  - Let a trailing `**/` match zero directories ([`44c9f46`](https://github.com/GitoxideLabs/gitoxide/commit/44c9f46178d3650285d609fad72714826ea9bfaa))
+  - Let a leading wildcard `**` span directories ([`e0012fb`](https://github.com/GitoxideLabs/gitoxide/commit/e0012fbd240e150648ea48c9bec55448476a5ab5))
+  - Merge pull request #3337 from GitoxideLabs/glob-case-sensitive-bracket ([`820cd82`](https://github.com/GitoxideLabs/gitoxide/commit/820cd82794ad127ddfda379f2f1646a0648270c4))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Benchmark common pathspecs and worktree walks ([`eac1d91`](https://github.com/GitoxideLabs/gitoxide/commit/eac1d912dfde2577702d97d2240188d73ad2b340))
+  - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
+
+</details>
+
 ## 0.23.0 (2026-11-22)
 
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 7 commits contributed to the release.
+- 8 commits contributed to the release.
 - 31 days passed between releases.
 - 0 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -23,6 +167,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 14 crates ([`541b4db`](https://github.com/GitoxideLabs/gitoxide/commit/541b4db0a59644b617a8b706b83af23e0b17f7f3))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3211 from GitoxideLabs/jiff-upgrade ([`12eff45`](https://github.com/GitoxideLabs/gitoxide/commit/12eff45f0e16fa7a9f75086034ccb0198f55b9f3))
   - Merge pull request #3143 from GitoxideLabs/fast-ci ([`c4a28f8`](https://github.com/GitoxideLabs/gitoxide/commit/c4a28f8c9331603ee2e2928974ee587a23026c49))

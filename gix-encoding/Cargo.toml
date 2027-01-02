@@ -2,7 +2,7 @@ lints.workspace = true
 
 [package]
 name = "gix-encoding"
-version = "0.1.0"
+version = "0.2.0"
 repository = "https://github.com/GitoxideLabs/gitoxide"
 license = "MIT OR Apache-2.0"
 description = "Strict, streaming character encodings for Git"
@@ -39,14 +39,14 @@ legacy = ["western"]
 asian = []
 
 [dependencies]
-gix-error = { version = "^0.5.3", path = "../gix-error" }
+gix-error = { version = "^0.5.4", path = "../gix-error" }
 
-gix-zlib = { version = "^0.4.1", path = "../gix-zlib" }
+gix-zlib = { version = "^0.5.0", path = "../gix-zlib" }
 document-features = { version = "0.2.0", optional = true }
 
 [build-dependencies]
-gix-error = { version = "^0.5.3", path = "../gix-error" }
-gix-zlib = { version = "^0.4.1", path = "../gix-zlib" }
+gix-error = { version = "^0.5.4", path = "../gix-error" }
+gix-zlib = { version = "^0.5.0", path = "../gix-zlib" }
 
 [dev-dependencies]
 gix-testtools = { path = "../tests/tools", default-features = false, features = [
