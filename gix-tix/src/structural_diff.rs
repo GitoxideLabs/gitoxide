@@ -494,8 +494,13 @@ impl Diff {
             match outline {
                 Ok(rendered) => {
                     if rendered.is_empty() {
+                        let message = if file.path.lines == Some((0, 0)) {
+                            "No content changes."
+                        } else {
+                            "Nothing to show in the outline; see the full diff."
+                        };
                         rows.push((
-                            Line::styled("No structural changes.", Style::default().add_modifier(Modifier::DIM)),
+                            Line::styled(message, Style::default().add_modifier(Modifier::DIM)),
                             None,
                         ));
                     }
@@ -1958,7 +1963,7 @@ mod tests {
             "implementation, values, and prose stay hidden: {output}"
         );
         assert!(
-            output.contains("No structural changes."),
+            output.contains("No content changes."),
             "mode-only and empty changes remain visible"
         );
         assert!(
@@ -2122,6 +2127,42 @@ mod tests {
         };
         let reopened = View::new(&diff, &mut settings, &colors, false);
         assert_eq!(text(&reopened.lines), filtered, "the filter persists across views");
+        Ok(())
+    }
+
+    #[test]
+    fn files_without_outline_rows_do_not_claim_to_be_unchanged() -> TestResult {
+        let repository = production_repository()?;
+        let mut diff = prepare_commit_with_repository(&repository, target(&repository, "tip", 0)?, "updated".into())?;
+        // Its mode changes as well, so it is listed even if only tests changed.
+        diff.files.retain(|file| file.path.path == "src/mode.rs");
+        let source = "/// Docs\nfn production() {}\n#[cfg(test)]\nfn test() {}\n";
+        for (after, lines, expected) in [
+            (source.to_owned(), (0, 0), "No content changes."),
+            (
+                source.replace("Docs", "Other"),
+                (1, 1),
+                "Nothing to show in the outline; see the full diff.",
+            ),
+            (
+                source.replace("test() {}", "test() { run() }"),
+                (1, 1),
+                "Nothing to show in the outline; see the full diff.",
+            ),
+        ] {
+            diff.files[0].outline = Ok(PreparedDiff::new(source, &after, Language::Rust)?);
+            diff.files[0].path.lines = Some(lines);
+            let options = Options {
+                production_only: true,
+                ..Options::default()
+            };
+            let (rows, _, _) = diff.render(&options, &Palette::PLAIN, false);
+            assert_eq!(
+                rows.last().expect("the file is listed").0.to_string(),
+                expected,
+                "changes outside the outline or hidden by a filter aren't denied: {after}"
+            );
+        }
         Ok(())
     }
 
