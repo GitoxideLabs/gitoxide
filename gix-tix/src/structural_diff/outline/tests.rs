@@ -239,6 +239,53 @@ class Service(Base):
 }
 
 #[test]
+fn python_top_level_code_outside_declarations_is_one_item() -> TestResult {
+    let script = "import private_old  # comment
+
+def main(): pass
+
+if __name__ == '__main__':
+    main()
+";
+    let options = Options {
+        find_renames: true,
+        production_only: true,
+        ..Options::default()
+    };
+    let item = "(top-level code)";
+    for (before, after, expected) in [
+        ("", script, format!("+{item}\n+def main(): …")),
+        (script, "", format!("-{item}\n-def main(): …")),
+        ("", "print(1)", format!("+{item}")),
+        ("print(1)", "print(2)", format!("~{item}")),
+        ("x = 1; print(1)", "x = 1; print(2)", format!("~{item}\n x = …")),
+        ("x = 1", "x = 1; print(2)", format!("+{item}\n x = …")),
+        (
+            script,
+            &script.replace("_old", "_new").replace("pass", "print()"),
+            format!("~{item}\n~def main(): …"),
+        ),
+        (
+            script,
+            &script.replace("    main()", "    main(1)"),
+            format!("~{item}\n def main(): …"),
+        ),
+        (script, &script.replace("comment", "other\n\n\\"), String::new()),
+        // This is a known limitation.
+        ("run(); x = 1", "x = 1; run()", String::new()),
+    ] {
+        let prepared = PreparedDiff::new(before, after, Language::Python)?;
+        assert!(prepared.has_code(&options), "top-level code counts as production code");
+        assert_eq!(
+            text(&prepared, &options),
+            expected,
+            "statements without an outline are marked together, without their text: {before:?} -> {after:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn renames_and_word_changes_can_be_redrawn_from_the_same_inputs() -> TestResult {
     let renamed = PreparedDiff::new(
         "fn old(value: u32) -> u32 { old(value) + 1 }",

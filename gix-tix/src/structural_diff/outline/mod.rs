@@ -15,7 +15,7 @@ use parse::Item;
 pub enum Language {
     /// Rust declarations, including modules, implementations, traits, and fields.
     Rust,
-    /// Python classes, functions, and named bindings.
+    /// Python classes, functions, and named bindings, with all other top-level code as one item.
     Python,
     /// TOML tables and keys, with values hidden.
     Toml,
@@ -104,7 +104,8 @@ pub struct RenderOptions {
 }
 
 /// Parsed outlines whose hidden implementation text participates only in comparison.
-/// Each input is stored once, shared by the declarations referring to it.
+/// Each input is stored once, shared by the declarations referring to it. Top-level Python code outside declarations is
+/// also stored separately.
 pub struct PreparedDiff {
     before: Vec<Item>,
     after: Vec<Item>,
