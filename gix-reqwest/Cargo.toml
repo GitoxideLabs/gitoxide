@@ -21,8 +21,25 @@ include = [
 ]
 
 [package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs", "--cfg", "reqwest_unstable"]
+# `just release` also uses these features for package verification. The HTTP/3
+# CI job enables `http3` separately with `reqwest_unstable`.
+features = [
+    "blocking",
+    "brotli",
+    "cookies",
+    "deflate",
+    "form",
+    "gzip",
+    "hickory-dns",
+    "json",
+    "multipart",
+    "native-tls-vendored",
+    "query",
+    "socks",
+    "stream",
+    "zstd",
+]
+rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [package.metadata.playground]
