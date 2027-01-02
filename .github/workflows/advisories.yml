@@ -28,7 +28,7 @@ jobs:
         run: |
           version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.metadata.qa["tool-versions"]["cargo-deny"]')
           echo "cargo-deny=$version" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-deny@${{ steps.version.outputs.cargo-deny }}
       - name: Check dependency advisories
