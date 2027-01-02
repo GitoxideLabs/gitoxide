@@ -448,7 +448,7 @@ impl Diff {
             lines.push(Line::from(if options.hide_modifications {
                 "No additions, deletions, or renames."
             } else if options.production_only {
-                "No production file changes."
+                "No production changes to show; see the full diff."
             } else {
                 "No file changes."
             }));
@@ -2433,7 +2433,7 @@ mod tests {
         };
         assert_eq!(
             text(&diff.render(&options, &Palette::default(), false).0),
-            "Changed files (0)  +0 -0\nNo production file changes.",
+            "Changed files (0)  +0 -0\nNo production changes to show; see the full diff.",
             "a selected file with only test edits has no tree entry, patch header, or false parent change"
         );
         Ok(())
