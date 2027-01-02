@@ -36,6 +36,61 @@ fn file_path_with_whitespace() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn percent_escapes_are_decoded_with_protocol_only() -> gix_testtools::TestResult {
+    for (input, path) in [
+        ("file:///a%20b", &b"/a b"[..]),
+        ("file:///a%2520b", b"/a%20b"),
+        ("file:///caf%C3%A9", "/café".as_bytes()),
+        ("file:///not-utf8-%FF", b"/not-utf8-\xff"),
+        ("file:///100%/%zz/%00", b"/100%/%zz/%00"),
+    ] {
+        let url = gix_url::parse(input)?;
+        assert_eq!(url.path, path, "{input}: Git decodes well-formed, non-NUL escapes");
+        assert_eq!(url.to_bstring(), input, "the original spelling is retained");
+    }
+    Ok(assert_url_roundtrip(
+        "/a%20b",
+        url_alternate(Scheme::File, None, None, None, b"/a%20b"),
+    )?)
+}
+
+#[test]
+fn literal_percent_signs_survive_serialization_with_protocol() -> gix_testtools::TestResult {
+    let local = gix_url::parse("/a%20b")?.with_request_alternate_form(false);
+    assert_eq!(local.to_bstring(), "file:///a%2520b");
+    assert_eq!(gix_url::parse(local.to_bstring())?.path, local.path);
+
+    let mut changed = gix_url::parse("file:///a%20b")?;
+    changed.path = "/c%20d".into();
+    assert_eq!(changed.to_bstring(), "file:///c%2520d");
+
+    for (path, expected) in [
+        (&b"/not-utf8-\xff"[..], "file:///not-utf8-%FF"),
+        (b"/%\xff%4\xff", "file:///%%FF%4%FF"),
+        (b"/100%/%zz/%%20", "file:///100%/%zz/%%2520"),
+        ("/café".as_bytes(), "file:///café"),
+    ] {
+        changed.path = path.into();
+        assert_eq!(changed.to_bstring(), expected, "only what is needed is encoded");
+        assert_eq!(gix_url::parse(changed.to_bstring())?.path, path);
+    }
+
+    let from_parts = gix_url::Url::from_parts(Scheme::File, None, None, None, None, "/a%20b".into(), false)?;
+    assert_eq!(from_parts.path, "/a%20b", "the path is data, not URL text");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn percent_sign_as_windows_drive_survives_serialization_with_protocol() -> gix_testtools::TestResult {
+    let url = gix_url::Url::from_parts(Scheme::File, None, None, None, None, "%:/repo".into(), false)?;
+    assert_eq!(url.host(), None);
+    assert_eq!(url.path, "%:/repo");
+    assert_eq!(gix_url::parse(url.to_bstring())?.path, "%:/repo");
+    Ok(())
+}
+
+#[test]
 fn no_username_expansion_for_file_paths_without_protocol() -> gix_testtools::TestResult {
     Ok(assert_url_roundtrip(
         "~/path/to/git",

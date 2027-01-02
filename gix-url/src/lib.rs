@@ -216,10 +216,11 @@ pub struct Url {
     pub port: Option<u16>,
     /// The path portion of the URL, usually the location of the git repository.
     ///
-    /// Percent-encoded characters are decoded during parsing (e.g., `%20` becomes a space in this field). SSH and Git
-    /// URLs leave malformed escapes and `%00` as written. An unchanged parsed path may retain its original encoded
-    /// spelling for serialization. Constructed or modified HTTP paths are percent-encoded during canonical
-    /// serialization; other schemes write the path bytes as stored.
+    /// Percent-encoded characters are decoded during parsing (e.g., `%20` becomes a space in this field). SSH, Git and
+    /// `file://` URLs leave malformed escapes and `%00` as written, and local paths are never decoded. An unchanged
+    /// parsed path may retain its original encoded spelling for serialization. Constructed or modified HTTP paths are
+    /// percent-encoded during canonical serialization, `file://` URLs only encode what would otherwise not parse back
+    /// to the same path, and other schemes write the path bytes as stored.
     ///
     /// Path normalization during parsing:
     /// - SSH/Git schemes: Leading `/~` is stripped (e.g., `/~repo` becomes `~repo`)
@@ -751,6 +752,29 @@ impl Url {
     }
 }
 
+/// Write the `path` of a `file://` URL so that parsing it, which decodes well-formed escapes, yields the same bytes.
+///
+/// That is the case if percent signs that would start an escape are encoded, along with bytes that aren't valid in a URL
+/// as they aren't UTF-8. Other percent signs are kept, notably those in a Windows drive prefix like `%:`.
+fn write_file_path(out: &mut dyn std::io::Write, path: &BStr) -> std::io::Result<()> {
+    for chunk in path.utf8_chunks() {
+        let mut rest = chunk.valid();
+        while let Some(pos) = rest.find('%') {
+            let (before, after) = (&rest[..pos], &rest[pos + 1..]);
+            out.write_all(before.as_bytes())?;
+            let starts_escape =
+                matches!(after.as_bytes(), [high, low, ..] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit());
+            out.write_all(if starts_escape { b"%25" } else { b"%" })?;
+            rest = after;
+        }
+        out.write_all(rest.as_bytes())?;
+        for byte in chunk.invalid() {
+            write!(out, "%{byte:02X}")?;
+        }
+    }
+    Ok(())
+}
+
 /// Serialization
 impl Url {
     /// Write all URL components, including the password, to `out` in a form suitable for parsing again.
@@ -917,6 +941,8 @@ impl Url {
                 "{}",
                 percent_encoding::percent_encode(&self.path, HTTP_PATH_ENCODE_SET)
             )?;
+        } else if self.scheme == Scheme::File {
+            write_file_path(out, self.path.as_ref())?;
         } else {
             out.write_all(&self.path)?;
         }
