@@ -9,7 +9,23 @@ use crate::{EMPTY_BLOB_SHA1, EMPTY_TREE_SHA1, SIZE_OF_SHA1_DIGEST};
 #[cfg(feature = "sha256")]
 use crate::{EMPTY_BLOB_SHA256, EMPTY_TREE_SHA256, SIZE_OF_SHA256_DIGEST};
 
-/// A borrowed reference to a hash identifying objects.
+/// A hash identifying an object, usually borrowed from another value.
+///
+/// An `&oid` value is a reference to the bytes of an object hash. For example,
+/// [`gix::Repository::find_commit`] takes an `&oid` to identify the commit, and
+/// [`gix::Repository::tree_index_status`] takes an '&oid' to identify the tree to be
+/// compared with the index.
+///
+/// The `oid` type itself is unsized, so functions work with `&oid`, rather than
+/// using the type directly. Think of `&oid` as analogous to `&str`: it's a
+/// wrapper around a `[u8]` byte slice that says how the bytes should be
+/// interpreted.
+///
+/// An [`ObjectId`] dereferences to an `oid`. If you need to go in the other
+/// direction, `ObjectId` implements `From<&oid>`.
+///
+/// [`gix::Repository::find_commit`]: ../gix/struct.Repository.html#method.find_commit
+/// [`gix::Repository::tree_index_status`]: ../gix/struct.Repository.html#method.tree_index_status
 ///
 /// # Future Proofing
 ///
