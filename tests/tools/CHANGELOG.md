@@ -5,6 +5,100 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.24.0 (2027-01-02)
+
+### Chore
+
+- <csr-id-8d00811dca1b39bb528e1c1299ed3692c701920d/> prepare changelog prior to release
+
+### Documentation
+
+- <csr-id-92361c928b4f13f360848de68a38944487c0013d/> give `signature` and `repository` one summary each
+  `rustdoc` joins documentation from where a module is declared with
+  documentation in its own file, without a paragraph break. Each page
+  therefore opened with two overlapping summaries. Combine them in each
+  module's own file.
+
+### New Features
+
+- <csr-id-82effa735728212434dac32398b0c6eb12f2664a/> add `write_fixture_tar()` and `unpack_fixture_tar()`
+  <!-- agent -->
+  
+  Callers that package fixtures outside the normal cache can use
+  `write_fixture_tar()` to write a deterministic, uncompressed archive and
+  `unpack_fixture_tar()` to extract it into a temporary directory.
+  
+  The cache uses the same writer and shares `unpack_fixture_tar_into()`
+  with the public unpacker. It keeps its archive format and skips fixture
+  metadata during extraction.
+
+### Bug Fixes
+
+- <csr-id-f5031eff4749334262dac4d44cd974d7d1940894/> restrict inherited subprocess environments
+  <!-- agent -->
+  A failed fixture printed an inherited API credential. The harness
+  copied the entire parent environment into `Command`, and its debug
+  representation exposed that environment in the failure diagnostics.
+  
+  Pass an allowlist of runtime settings and test controls to fixture
+  scripts, Git commands, and isolated test subprocesses. Fixture tests
+  pass custom inputs through arguments or fixture data. Format command
+  diagnostics using the executable, arguments, and working directory.
+  
+  Cover restricted inheritance and failure output with regressions.
+  The `gix-testtools` suite and five dependent integration suites pass
+  on macOS. The test code also passes a Windows cross-target check.
+- <csr-id-3befd38cc3771ec74b0f6d3bf42c75be0900017d/> confine Git discovery to scripted fixtures
+  <!-- agent -->
+  When a fixture is generated inside a checkout, Git can discover the
+  checkout and read its local config. A checkout-local `pack.threads`
+  setting can then break `git index-pack` during fixture generation.
+  
+  Set `GIT_CEILING_DIRECTORIES` to the fixture directory's parent when
+  launching the script. Git can still discover repositories inside the
+  fixture from nested directories. Test both discovery boundaries.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 22 commits contributed to the release over the course of 39 calendar days.
+- 40 days passed between releases.
+- 5 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - Prepare changelog prior to release ([`8d00811`](https://github.com/GitoxideLabs/gitoxide/commit/8d00811dca1b39bb528e1c1299ed3692c701920d))
+  - Merge pull request #3275 from GitoxideLabs/december-report ([`fae9f37`](https://github.com/GitoxideLabs/gitoxide/commit/fae9f37c9499e482de515e5e244d1bcbaff57301))
+  - Release gix-error v0.5.4, gix-macros v0.2.3, gix-date v0.20.0, gix-actor v0.46.0, gix-trace v0.3.3, gix-utils v0.6.0, gix-validate v0.13.3, gix-path v0.15.0, gix-quote v0.11.0, gix-command v0.13.0, gix-hash v0.30.0, gix-hashtable v0.20.0, gix-parallel v0.51.0, gix-fs v1.1.0, gix-tempfile v27.1.0, gix-object v0.68.0, gix-glob v0.31.0, gix-attributes v0.39.0, gix-zlib v0.5.0, gix-encoding v0.2.0, gix-packetline v0.24.3, gix-filter v0.38.0, gix-chunk v0.10.3, gix-commitgraph v0.44.0, gix-revwalk v0.40.0, gix-traverse v0.66.0, gix-worktree-stream v0.41.0, gix-archive v0.41.0, gix-lock v27.1.0, gix-index v0.60.0, gix-config-value v0.22.0, gix-pathspec v0.24.0, gix-ref v0.71.0, gix-sec v0.18.0, gix-discover v0.59.0, gix-ignore v0.26.0, gix-worktree v0.61.0, gix-imara-diff v0.3.5, gix-diff v0.72.0, gix-revision v0.54.0, gix-blame v0.22.0, gix-config v0.64.0, gix-prompt v0.20.0, gix-url v0.42.0, gix-credentials v0.44.0, gix-dir v0.34.0, gix-fsck v0.29.0, gix-notify v0.2.0, gix-fsmonitor v0.2.0, gix-mailmap v0.37.0, gix-merge v0.25.0, gix-negotiate v0.40.0, gix-note v0.5.0, gix-pack v0.79.0, gix-odb v0.89.0, gix-refspec v0.49.0, gix-shallow v0.17.0, gix-reqwest v0.1.0, gix-transport v0.64.0, gix-protocol v0.70.0, gix-status v0.39.0, gix-submodule v0.38.0, gix-worktree-state v0.39.0, gix v0.92.0, gitoxide-core v0.66.0, gix-tix v0.8.0, gitoxide v0.63.0, safety bump 53 crates ([`f0f84c5`](https://github.com/GitoxideLabs/gitoxide/commit/f0f84c544e12ec22574c86e959ca62af586acf75))
+  - Merge pull request #3391 from GitoxideLabs/include-order ([`4f32397`](https://github.com/GitoxideLabs/gitoxide/commit/4f323975695616ac9639da4fb3a72ddc87d6c4a8))
+  - Merge pull request #3390 from GitoxideLabs/ceiling-dirs ([`265dac6`](https://github.com/GitoxideLabs/gitoxide/commit/265dac67d3b0dbd177843c9a3254b9132a715b39))
+  - Merge pull request #3422 from EliahKagan/claude/undoubled-module-docs ([`47eca4e`](https://github.com/GitoxideLabs/gitoxide/commit/47eca4ec75fb346c06549b38ba644ff312f7c5ea))
+  - Give `signature` and `repository` one summary each ([`92361c9`](https://github.com/GitoxideLabs/gitoxide/commit/92361c928b4f13f360848de68a38944487c0013d))
+  - Merge pull request #3410 from yuxino/fix-rustdoc-redundant-monitor-links ([`4ef6b6f`](https://github.com/GitoxideLabs/gitoxide/commit/4ef6b6f18fa2210e5474b60625531c6784b1557a))
+  - Fix Clippy warnings from Rust 1.101 ([`53fba1b`](https://github.com/GitoxideLabs/gitoxide/commit/53fba1b0584364155257042b97630be2542e0111))
+  - Merge pull request #3378 from EliahKagan/copilot/run-ci/ci-document-features-docs ([`1eaf16a`](https://github.com/GitoxideLabs/gitoxide/commit/1eaf16a318cb300cbbea6d510b08510ed938d721))
+  - Add blocking nightly `docs-rs` QA and CI doc checks ([`7d8bca8`](https://github.com/GitoxideLabs/gitoxide/commit/7d8bca8ca88a5b3aae27018c8462d5882ba7ac2a))
+  - Merge pull request #3212 from GitoxideLabs/status-streaming ([`ce69d0e`](https://github.com/GitoxideLabs/gitoxide/commit/ce69d0ef3d62955012c820bcc4f0399ce70df8b1))
+  - Run missing feature-gated tests in QA ([`aae0af8`](https://github.com/GitoxideLabs/gitoxide/commit/aae0af872873d9a4d0fad910b5ef734a16e67828))
+  - Merge pull request #3289 from GitoxideLabs/supersede-3287 ([`d13f759`](https://github.com/GitoxideLabs/gitoxide/commit/d13f759fae7a1d3ecf8bb7c1956940d036c54a74))
+  - Restrict inherited subprocess environments ([`f5031ef`](https://github.com/GitoxideLabs/gitoxide/commit/f5031eff4749334262dac4d44cd974d7d1940894))
+  - Merge pull request #2853 from GitoxideLabs/odb-parallelism ([`9fd2e0d`](https://github.com/GitoxideLabs/gitoxide/commit/9fd2e0d934d4e38eb26c27fc2b14f18768aa7be8))
+  - Add `write_fixture_tar()` and `unpack_fixture_tar()` ([`82effa7`](https://github.com/GitoxideLabs/gitoxide/commit/82effa735728212434dac32398b0c6eb12f2664a))
+  - Merge pull request #3234 from GitoxideLabs/reintegrate-git ([`d26fc7e`](https://github.com/GitoxideLabs/gitoxide/commit/d26fc7e4d8c79114737952eb71154e854030d525))
+  - Merge pull request #3241 from GitoxideLabs/parallel-major-zero ([`a825f86`](https://github.com/GitoxideLabs/gitoxide/commit/a825f86d021b2db3b4cd4014468053ce26cfe5b4))
+  - Merge pull request #3240 from GitoxideLabs/validate-pack-offsets-on-lookup ([`5f8e26f`](https://github.com/GitoxideLabs/gitoxide/commit/5f8e26f31a49b393e4357eb5109bf8d2ac196d8a))
+  - Confine Git discovery to scripted fixtures ([`3befd38`](https://github.com/GitoxideLabs/gitoxide/commit/3befd38cc3771ec74b0f6d3bf42c75be0900017d))
+  - Merge pull request #3233 from GitoxideLabs/publish-testtools ([`06ab439`](https://github.com/GitoxideLabs/gitoxide/commit/06ab439f13287279415a032f3128eb9395a6bb7e))
+
+</details>
+
 ## 0.23.0 (2026-11-23)
 
 ### New Features
@@ -213,7 +307,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 28 commits contributed to the release.
+- 29 commits contributed to the release.
 - 30 days passed between releases.
 - 9 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -225,6 +319,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release gix-testtools v0.23.0 ([`700f786`](https://github.com/GitoxideLabs/gitoxide/commit/700f786a667878d5705588b6644e3b31a0767694))
   - Merge pull request #3151 from GitoxideLabs/report ([`2f9654e`](https://github.com/GitoxideLabs/gitoxide/commit/2f9654ef6058482fa8ad17da4a86bcb998ba02ad))
   - Release gix-error v0.5.3, gix-macros v0.2.2, gix-date v0.19.0, gix-actor v0.45.0, gix-trace v0.3.2, gix-validate v0.13.2, gix-path v0.14.2, gix-utils v0.5.3, gix-quote v0.10.2, gix-command v0.12.2, gix-hash v0.29.0, gix-hashtable v0.19.0, gix-parallel v0.50.2, gix-fs v1.0.0, gix-tempfile v27.0.0, gix-object v0.67.0, gix-glob v0.30.0, gix-attributes v0.38.0, gix-zlib v0.4.1, gix-encoding v0.1.0, gix-packetline v0.24.2, gix-filter v0.37.0, gix-chunk v0.10.2, gix-commitgraph v0.43.0, gix-revwalk v0.39.0, gix-traverse v0.65.0, gix-worktree-stream v0.40.0, gix-archive v0.40.0, gix-bitmap v0.6.2, gix-lock v27.0.0, gix-index v0.59.0, gix-config-value v0.21.2, gix-pathspec v0.23.0, gix-ignore v0.25.0, gix-worktree v0.60.0, gix-imara-diff v0.3.4, gix-diff v0.71.0, gix-blame v0.21.0, gix-ref v0.70.0, gix-sec v0.17.0, gix-config v0.63.0, gix-prompt v0.19.2, gix-url v0.41.0, gix-credentials v0.43.0, gix-discover v0.58.0, gix-dir v0.33.0, gix-fsck v0.28.0, gix-notify v0.1.0, gix-fsmonitor v0.1.0, gix-mailmap v0.36.2, gix-revision v0.53.0, gix-merge v0.24.0, gix-negotiate v0.39.0, gix-note v0.4.0, gix-pack v0.78.0, gix-odb v0.88.0, gix-refspec v0.48.0, gix-shallow v0.16.0, gix-transport v0.63.0, gix-protocol v0.69.0, gix-status v0.38.0, gix-submodule v0.37.0, gix-worktree-state v0.38.0, gix v0.91.0, gitoxide-core v0.65.0, gix-tix v0.7.0, gitoxide v0.62.0, safety bump 44 crates ([`df27410`](https://github.com/GitoxideLabs/gitoxide/commit/df27410adf06a49413eb84b9d6bc0a633ff94b78))
   - Merge pull request #3028 from GitoxideLabs/repo-sharing-permissions ([`a77e8d4`](https://github.com/GitoxideLabs/gitoxide/commit/a77e8d4170486d8c098faa58ab0774b1eb2a2e85))
