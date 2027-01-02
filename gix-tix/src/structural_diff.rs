@@ -48,7 +48,8 @@ pub(crate) fn prepare_file(repository_path: &Path, bare: bool, change: &FileChan
     let mut repository = crate::open_repository(repository_path, bare, false)?;
     repository.object_cache_size(OBJECT_CACHE_SIZE);
     let mut path = path.clone();
-    if path.lines.is_none() && !matches!(change, FileChange::Unavailable(_)) {
+    // The worktree may have changed since its status was obtained, so don't reuse the line counts.
+    if !matches!(change, FileChange::Unavailable(_)) {
         let (mut tree, mut worktree) = crate::line_diff_state(&repository)?;
         path.lines = crate::line_counts_for_change(&repository, change, &mut tree, worktree.as_mut())?;
     }
@@ -2226,6 +2227,27 @@ mod tests {
                 "the whole outline contains {content}: {output}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_worktree_file_does_not_reuse_line_counts() -> TestResult {
+        let repository = repository()?;
+        let changes = crate::load_worktree_diff_changes(&repository)?;
+        let (change, path) = changes
+            .diffs
+            .iter()
+            .zip(&changes.paths)
+            .find(|(_, path)| path.path == "src/untracked.rs")
+            .expect("the fixture has this untracked file");
+        let worktree = repository.workdir().expect("the fixture has a worktree");
+        let mut outdated = path.clone();
+        outdated.lines = Some((0, 0));
+        let diff = prepare_file(worktree, false, change, &outdated)?;
+        assert_eq!(
+            diff.files[0].path.lines, path.lines,
+            "the counts match the contents that are shown, not an earlier version"
+        );
         Ok(())
     }
 
