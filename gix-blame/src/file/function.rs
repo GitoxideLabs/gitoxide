@@ -11,7 +11,7 @@ use gix_object::{
 use gix_revision::{Graph, PriorityQueue, graph::LazyCommit};
 use smallvec::SmallVec;
 
-use super::{Change, UnblamedHunk, process_changes};
+use super::{Change, UnblamedHunk, ignored, process_changes};
 use crate::{
     BlameEntry, Options, Outcome, PreviousRevision, Statistics,
     types::{BlamePathEntry, Start},
@@ -213,10 +213,9 @@ pub fn file(
             continue;
         };
 
-        // This block asserts that, for every `UnblamedHunk`, all lines in the *Blamed File* are
-        // identical to the corresponding lines in the *Source File*.
+        // Ignored commits can pass blame between similar lines whose bytes differ.
         #[cfg(debug_assertions)]
-        {
+        if options.ignored_commits.is_empty() {
             let source_blob = odb.find_blob(&entry_id, &mut buf)?.data.to_vec();
             let mut source_interner = gix_diff::blob::Interner::new(source_blob.len() / 100);
             let source_lines_as_tokens: Vec<_> = tokens_for_diffing(&source_blob)
@@ -271,6 +270,8 @@ pub fn file(
         }
 
         let mut previous_revision = None;
+        let mut approximate_matches = Vec::new();
+        let ignore_suspect = options.ignored_commits.contains(&suspect);
         let more_than_one_parent = parent_ids.len() > 1;
         for (index, (parent_id, parent_commit_time)) in parent_ids.iter().enumerate() {
             queue.insert(*parent_commit_time, *parent_id);
@@ -300,7 +301,7 @@ pub fn file(
                 continue;
             };
 
-            match modification {
+            let (previous_id, id, renamed_from) = match modification {
                 TreeDiffChange::Addition { id } => {
                     if more_than_one_parent {
                         // Do nothing under the assumption that this always (or almost always)
@@ -321,78 +322,69 @@ pub fn file(
 
                         break 'outer;
                     }
+                    continue;
                 }
                 TreeDiffChange::Deletion => {
                     unreachable!("We already found file_path in suspect^{{tree}}, so it can't be deleted")
                 }
-                TreeDiffChange::Modification { previous_id, id } => {
-                    previous_revision.get_or_insert((*parent_id, None));
-                    let changes = blob_changes(
-                        &odb,
-                        resource_cache,
-                        id,
-                        previous_id,
-                        current_file_path,
-                        current_file_path,
-                        options.diff_algorithm,
-                        &mut stats,
-                    )?;
-                    hunks_to_blame = process_changes(hunks_to_blame, changes, suspect, *parent_id, None);
-                    if let Some(ref mut blame_path) = blame_path {
-                        let has_blame_been_passed = hunks_to_blame.iter().any(|hunk| hunk.has_suspect(parent_id));
-
-                        if has_blame_been_passed {
-                            let blame_path_entry = BlamePathEntry {
-                                source_file_path: current_file_path.to_owned(),
-                                previous_source_file_path: Some(current_file_path.to_owned()),
-                                commit_id: suspect,
-                                blob_id: id,
-                                previous_blob_id: previous_id,
-                                parent_index: index,
-                            };
-                            blame_path.push(blame_path_entry);
-                        }
-                    }
-                }
+                TreeDiffChange::Modification { previous_id, id } => (previous_id, id, None),
                 TreeDiffChange::Rewrite {
                     source_location,
                     source_id,
                     id,
-                } => {
-                    let changes = blob_changes(
-                        &odb,
-                        resource_cache,
-                        id,
-                        source_id,
-                        current_file_path,
-                        source_location.as_ref(),
-                        options.diff_algorithm,
-                        &mut stats,
-                    )?;
-                    hunks_to_blame = process_changes(
-                        hunks_to_blame,
-                        changes,
-                        suspect,
-                        *parent_id,
-                        Some(source_location.as_ref()),
-                    );
+                } => (source_id, id, Some(source_location)),
+            };
+            let renamed_path = renamed_from.as_deref().map(BStr::new);
+            let parent_path = renamed_path.unwrap_or(current_file_path);
+            let (changes, matches) = blob_changes(
+                &odb,
+                resource_cache,
+                id,
+                previous_id,
+                current_file_path,
+                parent_path,
+                options.diff_algorithm,
+                ignore_suspect,
+                &mut stats,
+            )?;
+            hunks_to_blame = process_changes(hunks_to_blame, changes, suspect, *parent_id, renamed_path);
+            paths_may_differ |= renamed_from.is_some();
+            previous_revision.get_or_insert_with(|| (*parent_id, renamed_from.clone()));
 
-                    if let Some(ref mut blame_path) = blame_path
-                        && hunks_to_blame.iter().any(|hunk| hunk.has_suspect(parent_id))
-                    {
-                        let blame_path_entry = BlamePathEntry {
-                            source_file_path: current_file_path.to_owned(),
-                            previous_source_file_path: Some(source_location.clone()),
-                            commit_id: suspect,
-                            blob_id: id,
-                            previous_blob_id: source_id,
-                            parent_index: index,
-                        };
-                        blame_path.push(blame_path_entry);
-                    }
-                    paths_may_differ = true;
-                    previous_revision.get_or_insert((*parent_id, Some(source_location)));
+            let mut path_entry = None;
+            if let Some(ref mut blame_path) = blame_path {
+                let entry = BlamePathEntry {
+                    source_file_path: current_file_path.to_owned(),
+                    previous_source_file_path: Some(parent_path.to_owned()),
+                    commit_id: suspect,
+                    blob_id: id,
+                    previous_blob_id: previous_id,
+                    parent_index: index,
+                };
+                if hunks_to_blame.iter().any(|hunk| hunk.has_suspect(parent_id)) {
+                    blame_path.push(entry);
+                } else {
+                    path_entry = Some(entry);
                 }
+            }
+            if !matches.is_empty() {
+                approximate_matches.push((*parent_id, renamed_from, matches, path_entry));
+            }
+        }
+
+        // An exact match in any parent takes precedence over a similar line in another parent.
+        for (parent_id, renamed_from, matches, path_entry) in approximate_matches {
+            hunks_to_blame = ignored::pass_blame(
+                hunks_to_blame,
+                suspect,
+                parent_id,
+                renamed_from.as_deref().map(BStr::new),
+                &matches,
+            );
+            if let (Some(blame_path), Some(entry)) = (&mut blame_path, path_entry)
+                && hunks_to_blame.iter().any(|hunk| hunk.has_suspect(&parent_id))
+            {
+                blame_path.push(entry);
             }
         }
 
@@ -778,8 +770,9 @@ fn blob_changes(
     file_path: &BStr,
     previous_file_path: &BStr,
     diff_algorithm: gix_diff::blob::Algorithm,
+    ignore_changes: bool,
     stats: &mut Statistics,
-) -> Result<Vec<Change>> {
+) -> Result<(Vec<Change>, Vec<ignored::LineMatch>)> {
     use gix_diff::blob::platform::prepare_diff::{Operation, TextChange};
 
     resource_cache.set_resource(
@@ -828,12 +821,14 @@ fn blob_changes(
     }
 
     // Blame selects its own algorithm, even when a driver requests an external diff.
-    Ok(blob_changes_from_data(
-        pair.before().as_slice(),
-        pair.after().as_slice(),
-        diff_algorithm,
-        stats,
-    ))
+    let (before, after) = (pair.before().as_slice(), pair.after().as_slice());
+    let changes = blob_changes_from_data(before, after, diff_algorithm, stats);
+    let matches = if ignore_changes {
+        ignored::matches(before, after, &changes)
+    } else {
+        Vec::new()
+    };
+    Ok((changes, matches))
 }
 
 fn blob_changes_from_data(
