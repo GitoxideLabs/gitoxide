@@ -166,7 +166,12 @@ impl File {
             return false;
         }
         match &self.outline {
-            Ok(outline) => outline.has_code(options) && (self.metadata_changed || outline.has_changes(options)),
+            // If nothing in the outline changed, then what did change, such as a comment, isn't known to be test-only.
+            Ok(outline) => {
+                let all = Options::default();
+                (outline.has_code(options) || !outline.has_code(&all))
+                    && (self.metadata_changed || outline.has_changes(options) || !outline.has_changes(&all))
+            }
             Err(_) => true,
         }
     }
@@ -2161,6 +2166,34 @@ mod tests {
                 rows.last().expect("the file is listed").0.to_string(),
                 expected,
                 "changes outside the outline or hidden by a filter aren't denied: {after}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn production_only_keeps_files_whose_changes_are_not_outlined() -> TestResult {
+        let repository = production_repository()?;
+        let mut diff = prepare_commit_with_repository(&repository, target(&repository, "tip", 0)?, "updated".into())?;
+        diff.files.retain(|file| file.path.path == "src/mixed.rs");
+        let options = Options {
+            production_only: true,
+            ..Options::default()
+        };
+        let mixed = "/// Docs\nfn production() {}\n#[cfg(test)]\nfn test() {}\n";
+        let tests = "// Docs\n#[cfg(test)]\nfn test() {}\n";
+        for (before, after, listed) in [
+            (mixed, mixed.replace("Docs", "Other"), true),
+            (mixed, mixed.replace("test() {}", "test() { run() }"), false),
+            ("//! Docs\n", "//! Other\n".into(), true),
+            (tests, tests.replace("Docs", "Other"), false),
+        ] {
+            diff.files[0].outline = Ok(PreparedDiff::new(before, &after, Language::Rust)?);
+            let (_, links, _) = diff.render(&options, &Palette::PLAIN, false);
+            assert_eq!(
+                links.len(),
+                usize::from(listed),
+                "changes outside the outline keep a file listed, unless only tests are outlined: {before} -> {after}"
             );
         }
         Ok(())
