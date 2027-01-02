@@ -2142,7 +2142,12 @@ mod tests {
         let mut diff = prepare_commit_with_repository(&repository, target(&repository, "tip", 0)?, "updated".into())?;
         // Its mode changes as well, so it is listed even if only tests changed.
         diff.files.retain(|file| file.path.path == "src/mode.rs");
-        let source = "/// Docs\nfn production() {}\n#[cfg(test)]\nfn test() {}\n";
+        let source = "
+            /// Docs
+            fn production() {}
+            #[cfg(test)]
+            fn test() {}
+        ";
         for (after, lines, expected) in [
             (source.to_owned(), (0, 0), "No content changes."),
             (
@@ -2181,8 +2186,17 @@ mod tests {
             production_only: true,
             ..Options::default()
         };
-        let mixed = "/// Docs\nfn production() {}\n#[cfg(test)]\nfn test() {}\n";
-        let tests = "// Docs\n#[cfg(test)]\nfn test() {}\n";
+        let mixed = "
+            /// Docs
+            fn production() {}
+            #[cfg(test)]
+            fn test() {}
+        ";
+        let tests = "
+            // Docs
+            #[cfg(test)]
+            fn test() {}
+        ";
         for (before, after, listed) in [
             (mixed, mixed.replace("Docs", "Other"), true),
             (mixed, mixed.replace("test() {}", "test() { run() }"), false),
