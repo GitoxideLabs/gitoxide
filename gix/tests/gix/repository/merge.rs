@@ -269,6 +269,55 @@ fn tree_merge_options() -> TestResult {
 }
 
 #[test]
+fn tree_merge_options_diff_algorithm() -> TestResult {
+    use gix::merge::{plumbing::blob::builtin_driver::text::Labels, tree::TreatAsUnresolved};
+
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_diff_algorithm_merge_repo.sh", |version| {
+            version >= (2, 47, 0)
+        })?
+    else {
+        // Before, `git merge` ignored `diff.algorithm`.
+        return Ok(());
+    };
+    let tree_ids = std::fs::read_to_string(fixture.join("trees"))?
+        .lines()
+        .map(|line| gix::ObjectId::from_hex(line.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (baseline, config, conflicted) in [
+        ("default", None, false),
+        ("histogram", Some("diff.algorithm=histogram"), false),
+        ("myers", Some("diff.algorithm=myers"), true),
+    ] {
+        let repo = gix::open_opts(&fixture, crate::util::restricted().config_overrides(config))?.with_object_memory();
+        let expected = std::fs::read_to_string(fixture.join(format!("{baseline}.tree")))?;
+        let expected_tree_id = gix::ObjectId::from_hex(expected.trim_end().as_bytes())?;
+        let mut outcome = repo.merge_trees(
+            tree_ids[0],
+            tree_ids[1],
+            tree_ids[2],
+            Labels {
+                ancestor: None,
+                current: Some("HEAD".into()),
+                other: Some("B".into()),
+            },
+            repo.tree_merge_options()?,
+        )?;
+        assert_eq!(
+            outcome.tree.write()?,
+            expected_tree_id,
+            "{baseline}: the merged content is the same as in Git"
+        );
+        assert_eq!(
+            outcome.has_unresolved_conflicts(TreatAsUnresolved::git()),
+            conflicted,
+            "{baseline}: the algorithm decides if there is a conflict"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn tree_merge_options_directory_renames() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
     for renames in ["merge.renames=false", "diff.renames=false"] {

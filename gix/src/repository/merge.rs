@@ -82,6 +82,8 @@ impl Repository {
     }
 
     /// Read all relevant configuration options to instantiate options for use in [`merge_trees()`](Self::merge_trees).
+    ///
+    /// Like Git's `ort` merge strategy, blobs are merged with the histogram diff algorithm unless `diff.algorithm` is set.
     pub fn tree_merge_options(&self) -> Result<crate::merge::tree::Options> {
         let (mut rewrites, is_configured) = crate::diff::utils::new_rewrites_inner(
             &self.config.resolved,
@@ -92,6 +94,11 @@ impl Repository {
         if !is_configured {
             rewrites = Some(Default::default());
         }
+        let mut blob_merge = self.blob_merge_options()?;
+        if self.config.resolved.string(tree::Diff::ALGORITHM).is_none() {
+            // Git's `ort` strategy has its own default, unlike `git diff` and `git merge-file` which use Myers.
+            blob_merge.text.diff_algorithm = gix_diff::blob::Algorithm::Histogram;
+        }
         Ok(gix_merge::tree::Options {
             rewrites,
             directory_renames: if rewrites.is_some() {
@@ -101,7 +108,7 @@ impl Repository {
             } else {
                 gix_merge::tree::DirectoryRenames::Disabled
             },
-            blob_merge: self.blob_merge_options()?,
+            blob_merge,
             blob_merge_command_ctx: self.command_context()?,
             fail_on_conflict: None,
             marker_size_multiplier: 0,
