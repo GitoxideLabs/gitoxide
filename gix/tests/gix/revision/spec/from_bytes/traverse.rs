@@ -124,3 +124,23 @@ fn ancestors() {
     }
     "#);
 }
+
+#[test]
+fn parent_range() -> TestResult {
+    let repo = repo("complex_graph")?;
+    for (spec, expected) in [
+        ("b^-", "d..b"),
+        ("a~1^-", "d..b"),
+        ("a^^-2", "e..b"),
+        ("a^2^-", "f..c"),
+        ("main@{0}^^-", "d..b"),
+        ("@{-2}^-", "b..main"),
+    ] {
+        assert_eq!(
+            parse_spec_no_baseline(spec, &repo)?,
+            parse_spec_no_baseline(expected, &repo)?,
+            "{spec} ends at the revision in front of `^-`"
+        );
+    }
+    Ok(())
+}
