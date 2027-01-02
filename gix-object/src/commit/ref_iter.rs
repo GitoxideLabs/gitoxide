@@ -1,5 +1,5 @@
 use gix_error::{ErrorExt, OptionExt, Result, ensure};
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use bstr::BStr;
 use gix_hash::{ObjectId, oid};
@@ -45,27 +45,38 @@ impl<'a> CommitRefIter<'a> {
 
 /// Access
 impl<'a> CommitRefIter<'a> {
-    /// Parse `data` as commit and return its PGP signature, along with *all non-signature* data as [`SignedData`], or `None`
-    /// if the commit isn't signed. All hashes in `data` are parsed as `object_hash`.
+    /// Parse `data` as commit and return its active signature, along with bytes excluding both Git
+    /// signature headers (`gpgsig` and `gpgsig-sha256`) as [`SignedData`], or `None` if the commit isn't signed
+    /// for `hash_kind`. All hashes in `data` are parsed as `hash_kind`. Duplicate active signature headers
+    /// are rejected as ambiguous.
     ///
     /// This allows the caller to validate the signature by passing the signed data along with the signature back to the program
     /// that created it.
     pub fn signature(data: &'a [u8], hash_kind: gix_hash::Kind) -> Result<Option<(Cow<'a, BStr>, SignedData<'a>)>> {
+        let mut signature = None;
+        let mut ranges = smallvec::SmallVec::<[Range<usize>; 2]>::new();
+
         let mut tokens = Self::from_bytes(data, hash_kind);
         while let Some(token) = tokens.next() {
             if let Token::ExtraHeader((name, value)) = token?
-                && name == signature_field_name(hash_kind)
+                && super::is_signature_field(name)
             {
                 // A remaining continuation means parsing stopped before its missing LF.
                 ensure!(!tokens.data.starts_with(parse::SPACE), crate::decode::empty_error());
+                if name == signature_field_name(hash_kind) {
+                    gix_error::ensure!(
+                        signature.is_none(),
+                        gix_error::validation("Duplicate active commit signature header")
+                    );
+                    signature = Some(value);
+                }
                 // The borrowed name starts at the signature field, after any ignored lines.
                 let start = name.as_ptr().addr() - data.as_ptr().addr();
-                let end = data.len() - tokens.data.len();
-                return Ok(Some((value, SignedData::new(data, start..end))));
+                ranges.push(start..data.len() - tokens.data.len());
             }
         }
 
-        Ok(None)
+        Ok(signature.and_then(|signature| SignedData::excluding(data, ranges).map(|data| (signature, data))))
     }
 
     /// Returns the object id of this commits tree if it is the first function called and if there is no error in decoding

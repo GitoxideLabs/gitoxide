@@ -19,6 +19,11 @@ pub enum Head {
     Attached(gix_ref::FullName),
     /// Check out a commit with a detached `HEAD`.
     Detached(gix_hash::ObjectId),
+    /// Install a symbolic `HEAD` whose full target beneath `refs/` does not exist yet.
+    ///
+    /// Local branches must not be reserved by another worktree. Other symbolic targets may be shared.
+    /// No branch, commit, or initial HEAD reflog is created.
+    Unborn(gix_ref::FullName),
 }
 
 /// A rejection reported by [`Repository::add_worktree()`][crate::Repository::add_worktree()].
@@ -38,6 +43,9 @@ pub enum Error {
     DestinationRegistered {
         destination: std::path::PathBuf,
     },
+    ReferenceExists {
+        name: gix_ref::FullName,
+    },
     Interrupted,
 }
 
@@ -55,6 +63,7 @@ impl std::fmt::Display for Error {
                     destination.display()
                 )
             }
+            Error::ReferenceExists { name } => write!(f, "The unborn HEAD target {name:?} already exists"),
             Error::Interrupted => f.write_str("Adding the worktree was interrupted"),
         }
     }
@@ -64,7 +73,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
             Error::NotLocalBranch { .. } => const { &ClassificationMarker::VALIDATION },
-            Error::CheckedOut { .. } | Error::DestinationRegistered { .. } => const { &ClassificationMarker::CONFLICT },
+            Error::CheckedOut { .. } | Error::DestinationRegistered { .. } | Error::ReferenceExists { .. } => {
+                const { &ClassificationMarker::CONFLICT }
+            }
             Error::Interrupted => const { &ClassificationMarker::CANCELLED },
         })
     }
@@ -74,7 +85,8 @@ impl crate::Repository {
     /// Add and check out a linked worktree at `destination` with the given `head`.
     ///
     /// Attached heads must name an existing local branch which isn't checked out or reserved by an ongoing
-    /// bisect or rebase in any worktree.
+    /// bisect or rebase in any worktree. Unborn heads leave the worktree and index empty without creating a
+    /// branch or HEAD reflog. Their target must not exist, and local branches must not be reserved.
     /// Reference namespaces are ignored for branch lookup, occupancy checks, and the returned repository, like
     /// `git worktree add`. The source repository's namespace is preserved.
     /// The destination must either not exist or be an empty, unregistered directory. Any files created by this
@@ -135,7 +147,35 @@ impl crate::Repository {
         head: Head,
         should_interrupt: &dyn Fn() -> bool,
     ) -> Result<PrepareCheckout> {
-        let destination = destination.as_ref();
+        self.prepare_worktree(destination.as_ref(), head, should_interrupt, false)
+    }
+
+    /// Register a linked worktree at `destination` with the given `head`, retaining any existing contents.
+    ///
+    /// The destination may be absent, empty, or populated, but must not contain a `.git` entry and must not
+    /// already be registered. HEAD validation and configuration inheritance match [`Self::add_worktree()`].
+    /// Only the `.git` link and private administration are created; no index or working files are written.
+    /// On failure, existing contents are retained and newly created registration files are removed.
+    /// Have `should_interrupt` return `true` to cancel before or during preparation.
+    /// The caller is responsible for preventing concurrent changes to the destination and its `.git` entry.
+    /// To check out an initially empty destination later, use [`crate::Worktree::checkout()`].
+    pub fn register_worktree(
+        &self,
+        destination: impl AsRef<Path>,
+        head: Head,
+        should_interrupt: &dyn Fn() -> bool,
+    ) -> Result<crate::Repository> {
+        self.prepare_worktree(destination.as_ref(), head, should_interrupt, true)?
+            .persist()
+    }
+
+    fn prepare_worktree(
+        &self,
+        destination: &Path,
+        head: Head,
+        should_interrupt: &dyn Fn() -> bool,
+        preserve_contents: bool,
+    ) -> Result<PrepareCheckout> {
         let relative_paths = Worktree::USE_RELATIVE_PATHS
             .enrich_error(self.config.resolved.boolean(Worktree::USE_RELATIVE_PATHS))
             .with_leniency(self.config.lenient_config)?
@@ -169,24 +209,47 @@ impl crate::Repository {
                     .detach();
                 (gix_ref::Target::Object(commit_id), root_tree_id)
             }
+            Head::Unborn(name) => {
+                ensure!(
+                    name.as_bstr().starts_with(b"refs/"),
+                    validation("An unborn HEAD must point to a full reference beneath refs/")
+                );
+                let mut source = self.clone();
+                source.clear_namespace();
+                ensure!(
+                    source.try_find_reference(name.as_ref())?.is_none(),
+                    Error::ReferenceExists { name: name.clone() }
+                );
+                if name.category() == Some(gix_ref::Category::LocalBranch)
+                    && let Some(worktree_dirs) = source.checked_out_branches_without_namespace()?.remove(&name)
+                {
+                    bail!(Error::CheckedOut { name, worktree_dirs });
+                }
+                (
+                    gix_ref::Target::Symbolic(name),
+                    gix_hash::ObjectId::empty_tree(self.object_hash()),
+                )
+            }
         };
         ensure!(!should_interrupt(), Error::Interrupted);
 
         let registered_destinations = self
             .checkout_paths_including_main()
             .or_raise(|| message("Could not determine existing checkout paths"))?;
-        let prepared = gix_worktree::add::prepare(
-            destination,
-            gix_worktree::add::Context {
-                common_dir: self.common_dir(),
-                current_dir: self.current_dir(),
-                git_dir: sparse_checkout_git_dir(self)?,
-            },
-            gix_worktree::add::Options {
-                relative_paths,
-                shared_repository_permissions: self.config.shared_repository_permissions,
-            },
-        )
+        let context = gix_worktree::add::Context {
+            common_dir: self.common_dir(),
+            current_dir: self.current_dir(),
+            git_dir: sparse_checkout_git_dir(self)?,
+        };
+        let options = gix_worktree::add::Options {
+            relative_paths,
+            shared_repository_permissions: self.config.shared_repository_permissions,
+        };
+        let prepared = if preserve_contents {
+            gix_worktree::add::prepare_in_place(destination, context, options)
+        } else {
+            gix_worktree::add::prepare(destination, context, options)
+        }
         .or_raise(|| message("Could not prepare the linked worktree"))?;
         // Compare canonical paths for existing directories, including Windows short-name aliases.
         // The `realpath()` comparison also handles registered directories that are missing.
@@ -286,7 +349,6 @@ impl crate::Repository {
         .or_raise(|| message("Could not open a worktree repository"))?
         .to_thread_local();
         repo.clear_namespace();
-
         if let Some(file) = worktree_config {
             if let Some(method) = repo.config.fsync.method_for(Components::CONFIG) {
                 gix_fs::sync(&file, method).or_raise(|| message("Could not sync the new worktree configuration"))?;
@@ -363,7 +425,7 @@ impl PrepareCheckout {
         P: NestedProgress,
         P::SubProgress: NestedProgress + 'static,
     {
-        match checkout_tree(&self.repo, &self.root_tree_id, progress, should_interrupt) {
+        match checkout_tree(&self.repo, &self.root_tree_id, progress, should_interrupt, None) {
             Ok(outcome) => Ok((self.persist()?, outcome)),
             Err(err) => {
                 if let Err(cleanup) = self.rollback() {
@@ -380,12 +442,24 @@ pub(crate) fn checkout_tree<P>(
     root_tree_id: &gix_hash::oid,
     mut progress: P,
     should_interrupt: &(dyn Fn() -> bool + Sync),
+    index_lock: Option<gix_lock::File>,
 ) -> Result<gix_worktree_state::checkout::Outcome>
 where
     P: NestedProgress,
     P::SubProgress: NestedProgress + 'static,
 {
     ensure!(!should_interrupt(), Error::Interrupted);
+    let index_lock = match index_lock {
+        Some(lock) => lock,
+        None => gix_lock::File::acquire(
+            repo.index_path(),
+            gix_lock::acquire::Fail::Immediately,
+            None,
+            repo.config.shared_repository_permissions,
+            Some(&gix_lock::acquire::resolve_symlink),
+        )
+        .or_raise(|| message("Could not lock the index for initial checkout"))?,
+    };
     let work_dir = repo
         .workdir()
         .ok_or_raise(|| validation("A bare repository has no worktree to check out"))?;
@@ -439,13 +513,27 @@ where
     files.show_throughput(started);
     bytes.show_throughput(started);
     ensure!(!should_interrupt(), Error::Interrupted);
-    index
-        .write(
-            Default::default(),
-            repo.config.shared_repository_permissions,
-            repo.config.fsync.method_for(Components::INDEX),
-        )
-        .or_raise(|| message("Could not write the linked worktree index"))?;
+    ensure!(
+        outcome.errors.is_empty()
+            && outcome.collisions.is_empty()
+            && outcome.delayed_paths_unknown.is_empty()
+            && outcome.delayed_paths_unprocessed.is_empty(),
+        message!("Initial checkout was incomplete: {outcome:?}")
+    );
+    let mut index_writer = std::io::BufWriter::with_capacity(64 * 1024, index_lock);
+    index.write_to(&mut index_writer, Default::default())?;
+    let mut index_lock = index_writer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)
+        .or_raise(|| message("Could not flush the initial checkout index"))?;
+    if let Some(method) = repo.config.fsync.method_for(Components::INDEX) {
+        index_lock
+            .with_mut(|file| gix_fs::sync(file, method))
+            .or_raise(|| message("Could not sync the initial checkout index"))?;
+    }
+    index_lock
+        .commit_closed()
+        .or_raise(|| message("Could not install the initial checkout index"))?;
     Ok(outcome)
 }
 

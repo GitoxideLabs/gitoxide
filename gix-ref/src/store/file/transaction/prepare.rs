@@ -32,7 +32,23 @@ impl Transaction<'_, '_> {
             .and_then(|buf| loose::Reference::try_from_path(name.to_owned(), &buf, store.object_hash).ok())
             .map(Reference::from);
         match (loose, packed) {
-            (None, Some(packed)) => packed.try_find(name).map(|reference| reference.map(Into::into)),
+            (None, Some(packed)) => {
+                let namespaced_name;
+                let name = match &store.namespace {
+                    Some(namespace) => {
+                        namespaced_name = namespace.to_owned().into_namespaced_name(name);
+                        namespaced_name.as_ref()
+                    }
+                    None => name,
+                };
+                Ok(packed.try_find(name)?.map(|reference| {
+                    let mut reference: Reference = reference.into();
+                    if let Some(namespace) = &store.namespace {
+                        reference.strip_namespace(namespace);
+                    }
+                    reference
+                }))
+            }
             (reference, _) => Ok(reference),
         }
     }
@@ -159,7 +175,10 @@ impl Transaction<'_, '_> {
                     let changed =
                         existing.target != *new || (is_symbolic && !matches!(expected, PreviousValue::MustNotExist));
                     if store.write_reflog != WriteReflog::Disable {
-                        change.previous_oid = store.reflog_oid(&existing.target);
+                        change.previous_oid = store.reflog_oid(&existing.target).or_raise(|| {
+                            Message::new("Could not resolve existing reference for reflog")
+                                .with("reference", change.update.name.as_bstr())
+                        })?;
                     }
                     *expected = PreviousValue::MustExistAndMatch(existing.target);
                     changed
@@ -260,7 +279,10 @@ impl Transaction<'_, '_> {
                 if log_mode == RefLog::Only {
                     continue;
                 }
-                let name = match possibly_adjust_name_for_prefixes(edit.update.name.as_ref()) {
+                let name = match possibly_adjust_name_for_prefixes(
+                    edit.update.name.as_ref(),
+                    matches!(edit.update.change, Change::Delete { .. }),
+                ) {
                     Some(n) => n,
                     None => continue,
                 };
@@ -385,12 +407,15 @@ fn reference_path_and_lock_boundary(store: &file::Store, name: &FullNameRef) -> 
     Ok((reference_path, lock_boundary))
 }
 
-fn possibly_adjust_name_for_prefixes(name: &FullNameRef) -> Option<FullName> {
+fn possibly_adjust_name_for_prefixes(name: &FullNameRef, deleting: bool) -> Option<FullName> {
     match name.category_and_short_name() {
         Some((c, sn)) => {
             use crate::Category::*;
             let sn = FullNameRef::new_unchecked(sn);
             match c {
+                // Older repositories may contain packed operation refs. Delete them where found,
+                // while continuing to keep new worktree-private references in loose storage.
+                Bisect | Rewritten if deleting => name.into(),
                 Bisect | Rewritten | WorktreePrivate | LinkedPseudoRef { .. } | PseudoRef | MainPseudoRef => None,
                 Tag | LocalBranch | RemoteBranch | Note => name.into(),
                 MainRef | LinkedRef { .. } => sn

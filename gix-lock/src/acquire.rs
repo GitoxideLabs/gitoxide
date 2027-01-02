@@ -57,7 +57,8 @@ impl File {
     /// Apply `shared_repository_permissions`, Git's parsed sharing policy, to the lock file and newly created directories
     /// after the process umask. Pass [`gix_fs::SharedPermissions::Umask`] to skip reading or rewriting permission metadata.
     ///
-    /// On Unix, lock files start with `0o666` before the umask and sharing policy are applied.
+    /// On Unix, lock files start with `0o666`, restricted by explicit sharing modes before creation.
+    /// The umask and final sharing policy are then applied.
     ///
     /// ### Warning of potential resource leak
     ///
@@ -79,7 +80,12 @@ impl File {
             shared_repository_permissions,
             resolve_resource,
             &|p, d, c| {
-                gix_tempfile::writable_at_with_optional_permissions(p, d, c, gix_fs::permissions_from_mode(0o666))
+                gix_tempfile::writable_at_with_optional_permissions(
+                    p,
+                    d,
+                    c,
+                    default_permissions(shared_repository_permissions),
+                )
             },
         )?;
         Ok(File {
@@ -107,7 +113,8 @@ impl Marker {
     /// If `boundary_directory` is given, missing directories will be created and removed up to that boundary on rollback.
     ///
     /// The sharing policy applies to both the marker and newly created directories.
-    /// On Unix, marker files start with `0o666` before the umask and sharing policy are applied.
+    /// On Unix, marker files start with `0o666`, restricted by explicit sharing modes before creation.
+    /// The umask and final sharing policy are then applied.
     ///
     /// ### Warning of potential resource leak
     ///
@@ -126,7 +133,14 @@ impl Marker {
             boundary_directory,
             shared_repository_permissions,
             &keep_resource,
-            &|p, d, c| gix_tempfile::mark_at_with_optional_permissions(p, d, c, gix_fs::permissions_from_mode(0o666)),
+            &|p, d, c| {
+                gix_tempfile::mark_at_with_optional_permissions(
+                    p,
+                    d,
+                    c,
+                    default_permissions(shared_repository_permissions),
+                )
+            },
         )?;
         Ok(Marker {
             created_from_file: false,
@@ -240,9 +254,39 @@ pub fn lock_path(resource_path: &Path) -> PathBuf {
     lock_path.into()
 }
 
+fn default_permissions(shared_repository_permissions: SharedPermissions) -> Option<std::fs::Permissions> {
+    // Restrictive policies must apply at creation: chmod cannot revoke an already-open descriptor.
+    let mode = match shared_repository_permissions {
+        SharedPermissions::Explicit(mode) => 0o666 & mode,
+        _ => 0o666,
+    };
+    gix_fs::permissions_from_mode(mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn restrictive_permissions_apply_before_the_file_is_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (policy, expected) in [
+            (SharedPermissions::Umask, 0o666),
+            (SharedPermissions::Group, 0o666),
+            (SharedPermissions::Explicit(0o640), 0o640),
+            (SharedPermissions::Explicit(0o600), 0o600),
+            (SharedPermissions::Explicit(0o740), 0o640),
+        ] {
+            let initial = default_permissions(policy).expect("Unix has creation permissions");
+            assert_eq!(
+                initial.mode(),
+                expected,
+                "a restrictive policy cannot briefly expose a readable lock before chmod"
+            );
+        }
+    }
 
     #[test]
     fn add_lock_suffix_to_file_with_extension() {

@@ -151,7 +151,10 @@ impl Store {
         log: &LogChange,
         committer: Option<gix_actor::SignatureRef<'_>>,
     ) -> Result {
-        let Some(new_oid) = self.reflog_oid(new) else {
+        let Some(new_oid) = self.reflog_oid(new).or_raise(|| {
+            Message::new("Could not resolve new reference for reflog").with("reference", edit.update.name.as_bstr())
+        })?
+        else {
             return Ok(());
         };
         self.reflog_create_or_append(

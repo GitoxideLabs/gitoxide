@@ -215,14 +215,6 @@ static GIT_CONFIG: &[Record] = &[
         usage: Planned(""),
     },
     Record {
-        config: "fetch.prune",
-        usage: Planned(""),
-    },
-    Record {
-        config: "fetch.pruneTags",
-        usage: Planned(""),
-    },
-    Record {
         config: "fetch.writeCommitGraph",
         usage: Planned(""),
     },
@@ -376,12 +368,6 @@ static GIT_CONFIG: &[Record] = &[
         config: "http.<url>.*",
         usage: Planned(
             "It's a vital part of git configuration. It's unclear how to get a baseline from 'git' for this one.",
-        ),
-    },
-    Record {
-        config: "init.templateDir",
-        usage: NotPlanned(
-            "'git' expects this dir to be a valid git dir - I'd find additive template dirs more interesting, or changes done afterwards procedurally. Maybe this needs a 'init_or_open' semantic to be really useful",
         ),
     },
     Record {

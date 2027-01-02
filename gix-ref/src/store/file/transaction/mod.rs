@@ -1,11 +1,11 @@
 use std::fmt::Formatter;
 
+use gix_error::Result;
 use gix_hash::ObjectId;
 use gix_object::bstr::BString;
 
 use crate::{
     Target,
-    file::ReferenceExt,
     store_impl::{file, file::Transaction},
     transaction::RefEdit,
 };
@@ -73,20 +73,24 @@ impl std::borrow::BorrowMut<RefEdit> for Edit {
 }
 
 impl file::Store {
-    fn reflog_oid(&self, target: &Target) -> Option<ObjectId> {
-        match target {
-            Target::Object(id) => Some(*id),
-            Target::Symbolic(name) => {
-                // Git skips the reflog when the new target cannot be resolved, and uses a
-                // null ID for an unborn old target. A missing pack need not prevent loose lookup.
-                let packed = self.assure_packed_refs_uptodate().ok().flatten();
-                let packed = packed.as_ref().map(|buf| &***buf);
-                self.try_find_full_name(name.as_ref(), packed)
-                    .ok()??
-                    .follow_to_object_packed(self, packed)
-                    .ok()
-            }
+    fn reflog_oid(&self, target: &Target) -> Result<Option<ObjectId>> {
+        if let Target::Object(id) = target {
+            return Ok(Some(*id));
         }
+        let packed = self.assure_packed_refs_uptodate()?;
+        let packed = packed.as_ref().map(|buf| &***buf);
+        let mut target = target.clone();
+        // Dangling and cyclic chains have no object ID, while lookup errors must propagate.
+        for _ in 0..5 {
+            let Target::Symbolic(name) = target else {
+                break;
+            };
+            let Some(reference) = self.try_find_full_name(name.as_ref(), packed)? else {
+                return Ok(None);
+            };
+            target = reference.target;
+        }
+        Ok(target.try_id().map(ToOwned::to_owned))
     }
 }
 
@@ -109,6 +113,14 @@ impl file::Store {
 }
 
 impl<'p> Transaction<'_, 'p> {
+    /// Inspect the prepared edits without releasing their reference locks.
+    ///
+    /// Before [`Self::prepare()`] this iterator is empty. Prepared edits include symbolic
+    /// reference expansion and the previous values observed while holding the locks.
+    pub fn edits(&self) -> impl Iterator<Item = &RefEdit> {
+        self.updates.iter().flatten().map(|edit| &edit.update)
+    }
+
     /// Configure the way packed refs are handled during the transaction
     pub fn packed_refs(mut self, packed_refs: PackedRefs<'p>) -> Self {
         self.packed_refs = packed_refs;

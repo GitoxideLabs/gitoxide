@@ -36,6 +36,8 @@ impl<'repo> Remote<'repo> {
             fetch_specs,
             push_specs,
             fetch_tags,
+            command_environment: Vec::new(),
+            working_dir: None,
             repo,
         };
         if should_rewrite_urls {
@@ -59,6 +61,8 @@ impl<'repo> Remote<'repo> {
             fetch_specs: Vec::new(),
             push_specs: Vec::new(),
             fetch_tags: Default::default(),
+            command_environment: Vec::new(),
+            working_dir: None,
             repo,
         };
         if should_rewrite_urls {

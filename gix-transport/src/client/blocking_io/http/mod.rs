@@ -600,7 +600,7 @@ impl<H: Http> blocking_io::Transport for Transport<H> {
             }
             slot @ None => slot.insert(StreamingPeekableIter::new(body, &[PacketLineRef::Flush], self.trace)),
         };
-        Ok(RequestWriter::new_from_bufread(
+        Ok(RequestWriter::new_from_bufread_with_send(
             post_body,
             Box::new(HeadersThenBody {
                 http: &self.http,
@@ -678,6 +678,10 @@ impl<H: Http, B: ReadlineBufRead + Unpin> ReadlineBufRead for HeadersThenBody<'_
 impl<'a, H: Http, B: ExtendedBufRead<'a> + Unpin> ExtendedBufRead<'a> for HeadersThenBody<'_, H, B> {
     fn set_progress_handler(&mut self, handle_progress: Option<HandleProgress<'a>>) {
         self.body.set_progress_handler(handle_progress);
+    }
+
+    fn set_progress_handler_raw(&mut self, handle_progress: Option<HandleProgress<'a>>) {
+        self.body.set_progress_handler_raw(handle_progress);
     }
 
     fn peek_data_line(&mut self) -> Option<std::io::Result<std::result::Result<&[u8], client::Error>>> {

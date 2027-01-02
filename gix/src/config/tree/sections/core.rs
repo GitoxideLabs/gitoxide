@@ -56,6 +56,8 @@ impl Core {
         FsyncMethod::new_with_validate("fsyncMethod", &config::Tree::CORE, validate::FsyncMethod)
             .with_note("Defaults to `writeout-only` on Apple platforms, `batch` on Windows, and `fsync` elsewhere.")
             .with_deviation("Gitoxide accepts additional `best-effort` and `-best-effort` values.");
+    /// The `core.hooksPath` key.
+    pub const HOOKS_PATH: keys::Path = keys::Path::new_path("hooksPath", &config::Tree::CORE);
     /// The `core.ignoreCase` key.
     pub const IGNORE_CASE: keys::Boolean = keys::Boolean::new_boolean("ignoreCase", &config::Tree::CORE);
     /// The `core.configLockTimeout` key.
@@ -179,6 +181,7 @@ impl Section for Core {
             &Self::FS_CACHE,
             &Self::FSYNC,
             &Self::FSYNC_METHOD,
+            &Self::HOOKS_PATH,
             &Self::IGNORE_CASE,
             &Self::CONFIG_LOCK_TIMEOUT,
             &Self::FILES_REF_LOCK_TIMEOUT,

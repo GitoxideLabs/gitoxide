@@ -30,6 +30,10 @@ pub type Names = BTreeSet<BString>;
 mod name;
 
 mod build;
+#[cfg(feature = "blocking-network-client")]
+mod local;
+#[cfg(feature = "blocking-network-client")]
+mod push;
 
 ///
 pub mod init;
